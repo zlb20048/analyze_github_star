@@ -15,8 +15,8 @@
     {
       "binding": "DB",
       "database_name": "github-pulse",
-      // 占位 UUID：本地开发（wrangler dev / next dev）只用本地模拟库，不会用到它；
-      // 部署前执行 `wrangler d1 create github-pulse` 后把真实 id 填到这里。
+      // 已在 Cloudflare 控制台创建的真实库 id（本地开发只用 miniflare 模拟库，不会访问它）；
+      // 换账号或另建库时，把新库的 Database ID 填到这里即可。
       "database_id": "ea2765b9-9280-42f8-a6f3-2d5da753d418"
     }
   ],

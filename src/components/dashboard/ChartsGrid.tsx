@@ -1,16 +1,62 @@
 'use client';
 
-import type { ReactNode } from 'react';
+import dynamic from 'next/dynamic';
+import type { ComponentType, ReactNode } from 'react';
 import type { DashboardData, RankedRepo } from '@/lib/types';
 import { formatInt } from '@/lib/utils';
 import { formatDelta } from '@/components/charts/transforms';
-import { DeltaBarChart } from '@/components/charts/DeltaBarChart';
-import { LanguageDonutChart } from '@/components/charts/LanguageDonutChart';
-import { StarHistogramChart } from '@/components/charts/StarHistogramChart';
-import { AgeScatterChart } from '@/components/charts/AgeScatterChart';
-import { TrendAreaChart } from '@/components/charts/TrendAreaChart';
-import { CompareRadarChart } from '@/components/charts/CompareRadarChart';
 import type { SnapshotPoint } from '@/lib/types';
+
+/**
+ * 图表组件改为 `next/dynamic` 懒加载，并禁用 SSR。
+ *
+ * 为什么必须这样做：ECharts + zrender 在 dev 模式下未压缩体积合计约 3.4MB
+ * （实测：`echarts/core`+`charts`+`components`+`coord`+`data`+`model`+`scale`
+ * +`util` 加 `zrender`，占首屏全部 JS 的近一半）。这些模块原本在
+ * `Chart.tsx` 顶层被静态 import，而 `Chart.tsx` 又被本文件静态 import，
+ * 结果是：只要 `DashboardView` 这一个客户端组件要挂载，浏览器就必须先
+ * 下载 / 编译 / 执行完整个 echarts 技术栈——KPI 卡片和榜单表格本身跟图表
+ * 无关，却被迫陪绑等待，哪怕接口数据早就到了。这正是「界面一直在加载、
+ * 迟迟看不到任何数据」的真实根因之一：拖慢体感的不是接口，是这块本不该
+ * 挡在首屏关键路径上的巨型 JS。
+ *
+ * 拆成独立 chunk（`ssr:false` 让它只在浏览器端按需请求）之后，KPI/表格
+ * 可以在数据一到就立即渲染，图表区域各自异步补上，互不阻塞；加载占位用
+ * 与骨架屏一致的 `.skeleton` 样式，避免图表到位前出现布局跳动。
+ */
+function chartLoading(height: number): () => ReactNode {
+  return () => <div className="skeleton w-full rounded-lg" style={{ height }} />;
+}
+
+const DeltaBarChart = dynamic(
+  () => import('@/components/charts/DeltaBarChart').then((m) => m.DeltaBarChart),
+  { ssr: false, loading: chartLoading(360) },
+) as ComponentType<import('@/components/charts/DeltaBarChart').DeltaBarChartProps>;
+
+const LanguageDonutChart = dynamic(
+  () => import('@/components/charts/LanguageDonutChart').then((m) => m.LanguageDonutChart),
+  { ssr: false, loading: chartLoading(360) },
+) as ComponentType<import('@/components/charts/LanguageDonutChart').LanguageDonutChartProps>;
+
+const StarHistogramChart = dynamic(
+  () => import('@/components/charts/StarHistogramChart').then((m) => m.StarHistogramChart),
+  { ssr: false, loading: chartLoading(360) },
+) as ComponentType<import('@/components/charts/StarHistogramChart').StarHistogramChartProps>;
+
+const AgeScatterChart = dynamic(
+  () => import('@/components/charts/AgeScatterChart').then((m) => m.AgeScatterChart),
+  { ssr: false, loading: chartLoading(380) },
+) as ComponentType<import('@/components/charts/AgeScatterChart').AgeScatterChartProps>;
+
+const TrendAreaChart = dynamic(
+  () => import('@/components/charts/TrendAreaChart').then((m) => m.TrendAreaChart),
+  { ssr: false, loading: chartLoading(320) },
+) as ComponentType<import('@/components/charts/TrendAreaChart').TrendAreaChartProps>;
+
+const CompareRadarChart = dynamic(
+  () => import('@/components/charts/CompareRadarChart').then((m) => m.CompareRadarChart),
+  { ssr: false, loading: chartLoading(320) },
+) as ComponentType<import('@/components/charts/CompareRadarChart').CompareRadarChartProps>;
 
 /** 单个图表卡片的外壳：标题 + 可选说明 + 图表本体 */
 function ChartCard({

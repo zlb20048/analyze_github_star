@@ -105,3 +105,10 @@ GitHub Search API ──────────────► src/lib/github/s
 - 无新依赖偏好：图标为内联 SVG，样式只用 Tailwind 4 的 `@theme` token（`src/app/globals.css`），不引入 UI 库。
 - 根目录 `AGENTS.md` 由 `next dev`/`next build` 自动生成并会重写，不要手改或删除。
 - 修改数据口径或 API 契约时，同步更新 `openspec/changes/github-pulse-dashboard/specs/`、`README.md` 与对应单测；`service.test.ts` 用 `vi.hoisted` mock 掉了 db 与两个上游模块，新增逻辑要保持零真实网络请求。
+
+## 开发环境陷阱（踩过，务必记住）
+
+- **必须用 `http://localhost:3000` 访问，不要用 `127.0.0.1` / 局域网 IP / 端口转发域名。** Next 16 的 dev server 默认只放行 `Origin` 为 `localhost`、`*.localhost` 的请求（实现见 `node_modules/next/dist/server/lib/router-utils/block-cross-site-dev.js`），其他来源访问 `/_next/*` 会被打断，HMR 的 WebSocket 直接被拒（raw socket 被 `end('Unauthorized')`，抓包表现为非法 HTTP 响应）。后果极具迷惑性：页面 HTML 与静态 chunk 都返回 200，但 Turbopack 客户端永远不完成引导、React 不水合，于是**永远停在服务端渲染出来的骨架屏**——没有任何 `/api` 请求发出，控制台也没有 `[HMR] connected`。判断方法：正常加载时控制台一定有 `[HMR] connected`。`next.config.ts` 里的 `allowedDevOrigins` 已预置 `127.0.0.1` 等常用入口，改用其它主机名/域名时需自行添加并**重启** dev server（配置热更新不生效）。
+- **不要在 `next dev` 运行期间执行 `npm run build`**：两者共用 `.next`，生产构建会重写 dev server 的 chunk 与 manifest，可能让运行中的 dev server 变成「chunk 200 但不水合」的坏状态。要验证生产构建，先停 dev server，构建完再重启。
+- 本机出网经系统代理（`HTTP_PROXY` / `NODE_USE_ENV_PROXY=1`），Node 22 undici 的 `EnvHttpProxyAgent` 对 `AbortSignal` 的支持不完整，因此 `src/lib/github/client.ts` 用 `Promise.race` 做了独立硬超时兜底，抓取一律走 `ghFetch` / `rawFetch`，**禁止直接裸 `fetch()` 访问外网**。
+

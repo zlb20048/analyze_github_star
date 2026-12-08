@@ -1,0 +1,227 @@
+'use client';
+
+import type { RankingDimension, TimeWindow } from '@/lib/types';
+import {
+  DIMENSION_LABELS,
+  DIMENSIONS,
+  TIME_WINDOWS,
+  WINDOWS,
+  cn,
+  formatRelativeTime,
+} from '@/lib/utils';
+import { ThemeToggle } from '@/components/ui/ThemeToggle';
+import {
+  AlertIcon,
+  CameraIcon,
+  PulseIcon,
+  RefreshIcon,
+} from '@/components/ui/icons';
+
+/** 顶部工具栏 props */
+export interface ToolbarProps {
+  window: TimeWindow;
+  dimension: RankingDimension;
+  /** 数据最后更新时间（ISO），首次加载完成前为空 */
+  updatedAt?: string;
+  /** 上游缓存过期标记 */
+  stale: boolean;
+  /** 是否正在请求榜单 */
+  loading: boolean;
+  /** 是否正在写入快照 */
+  snapshotting: boolean;
+  /**
+   * 上游数据源整体不可用（degraded）。
+   * 优先级高于 stale：stale 只是「展示的是过期缓存」，upstreamDown 则代表
+   * 当前完全没有可信数据，徽标需要明确告知用户这是服务侧故障而非数据恰好为空。
+   */
+  upstreamDown?: boolean;
+  onWindowChange: (window: TimeWindow) => void;
+  onDimensionChange: (dimension: RankingDimension) => void;
+  onRefresh: () => void;
+  onSnapshot: () => void;
+}
+
+/**
+ * 顶部工具栏。
+ *
+ * 布局策略：品牌与操作区在桌面两端对齐，中间放窗口/维度分段控件；
+ * 窄屏统一换行，分段控件允许自身横向滚动（容器 overflow-x-auto），
+ * 页面级不会出现横向滚动条。
+ */
+export function Toolbar({
+  window,
+  dimension,
+  updatedAt,
+  stale,
+  loading,
+  snapshotting,
+  upstreamDown = false,
+  onWindowChange,
+  onDimensionChange,
+  onRefresh,
+  onSnapshot,
+}: ToolbarProps) {
+  return (
+    <header className="glass-card sticky top-3 z-30 rounded-2xl px-4 py-3 sm:px-5">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
+        {/* 品牌区 */}
+        <div className="flex min-w-0 items-center gap-3">
+          <span className="relative flex size-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-accent to-accent-2 text-white shadow-lg shadow-accent/20">
+            <PulseIcon className="size-5" strokeWidth={2.2} />
+          </span>
+          <div className="min-w-0">
+            <h1 className="flex items-baseline gap-2 text-lg font-semibold tracking-tight">
+              <span className="gradient-text">GitHub Pulse</span>
+              <span className="hidden text-xs font-normal text-faint sm:inline">
+                热度仪表盘
+              </span>
+            </h1>
+            <p className="truncate text-[11px] text-muted">
+              {WINDOWS[window].label} · 热门样本与历史快照
+            </p>
+          </div>
+        </div>
+
+        {/* 窗口切换 */}
+        <div
+          className="thin-scrollbar -mx-1 max-w-full overflow-x-auto px-1"
+          role="group"
+          aria-label="时间窗口"
+        >
+          <div className="flex items-center gap-1 rounded-xl border border-line bg-surface/50 p-1">
+            {TIME_WINDOWS.map((item) => {
+              const active = item === window;
+              return (
+                <button
+                  key={item}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => onWindowChange(item)}
+                  className={cn(
+                    'focus-ring whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition',
+                    active
+                      ? 'bg-gradient-to-r from-accent to-accent-2 text-white shadow-sm shadow-accent/25'
+                      : 'text-muted hover:bg-surface hover:text-ink',
+                  )}
+                >
+                  {WINDOWS[item].short}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* 维度切换 */}
+        <div
+          className="thin-scrollbar -mx-1 max-w-full overflow-x-auto px-1"
+          role="group"
+          aria-label="榜单维度"
+        >
+          <div className="flex items-center gap-1 rounded-xl border border-line bg-surface/50 p-1">
+            {DIMENSIONS.map((item) => {
+              const active = item === dimension;
+              return (
+                <button
+                  key={item}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => onDimensionChange(item)}
+                  className={cn(
+                    'focus-ring whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition',
+                    active
+                      ? 'bg-accent-soft text-accent'
+                      : 'text-muted hover:bg-surface hover:text-ink',
+                  )}
+                >
+                  {DIMENSION_LABELS[item]}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* 右侧操作区 */}
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          {/*
+            更新时间 / stale 徽标：此前用 `hidden sm:block` 在移动端完全隐藏，
+            但「上次更新于」与过期提示是规格要求的常驻状态信息，不应该只有桌面端能看到；
+            窄屏改为单独占一行左对齐，避免和右侧按钮挤在一起换行错位。
+          */}
+          <div className="mr-1 w-full text-left text-[11px] leading-tight text-muted sm:order-none sm:w-auto sm:text-right">
+            {upstreamDown ? (
+              // 上游完全不可用：不能再用绿色「实时」误导用户，直接给出故障徽标，
+              // 具体的重试入口交给页面主体的 ErrorState，这里只负责状态可见性。
+              <span className="inline-flex items-center gap-1 rounded-full bg-danger/10 px-2 py-0.5 font-medium text-danger">
+                <AlertIcon className="size-3" />
+                上游异常
+              </span>
+            ) : stale ? (
+              // 规格要求过期提示为完整一句「数据可能已过期 · 上次更新于 <时间>」，
+              // 不拆成徽标 + 时间两行，避免用户只看到徽标而忽略具体时间。
+              <span
+                className="inline-flex items-center gap-1 rounded-full bg-warning/10 px-2 py-0.5 font-medium text-warning"
+                title={
+                  updatedAt
+                    ? new Date(updatedAt).toLocaleString('zh-CN', { hour12: false })
+                    : undefined
+                }
+              >
+                <AlertIcon className="size-3" />
+                数据可能已过期 · 上次更新于{' '}
+                <span className="font-mono">
+                  {updatedAt ? formatRelativeTime(updatedAt) : '未知'}
+                </span>
+              </span>
+            ) : (
+              <>
+                <div className="flex items-center justify-start gap-1.5 sm:justify-end">
+                  <span className="inline-flex items-center gap-1 rounded-full bg-success/10 px-2 py-0.5 font-medium text-success">
+                    <span className="size-1.5 rounded-full bg-success" />
+                    实时
+                  </span>
+                </div>
+                <div className="mt-1 whitespace-nowrap">
+                  更新于{' '}
+                  <span
+                    className="font-mono"
+                    title={
+                      updatedAt
+                        ? new Date(updatedAt).toLocaleString('zh-CN', { hour12: false })
+                        : undefined
+                    }
+                  >
+                    {updatedAt ? formatRelativeTime(updatedAt) : '等待数据…'}
+                  </span>
+                </div>
+              </>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={loading}
+            aria-label="刷新榜单数据"
+            title="刷新榜单数据"
+            className="focus-ring inline-flex size-9 items-center justify-center rounded-lg border border-line bg-surface/60 text-muted transition hover:border-line-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <RefreshIcon className={cn('size-4', loading && 'animate-spin')} />
+          </button>
+
+          <button
+            type="button"
+            onClick={onSnapshot}
+            disabled={snapshotting}
+            title="抓取当前榜单并写入本地快照"
+            className="focus-ring inline-flex h-9 items-center gap-1.5 rounded-lg border border-line bg-surface/60 px-3 text-xs font-medium text-muted transition hover:border-line-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <CameraIcon className={cn('size-4', snapshotting && 'animate-pulse')} />
+            <span>{snapshotting ? '写入中…' : '快照'}</span>
+          </button>
+
+          <ThemeToggle />
+        </div>
+      </div>
+    </header>
+  );
+}

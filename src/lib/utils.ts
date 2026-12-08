@@ -1,0 +1,77 @@
+import type { TimeWindow } from './types';
+
+/** 各时间窗口的天数与展示文案 */
+export const WINDOWS: Record<TimeWindow, { days: number; label: string; short: string; since: string | null }> = {
+  daily: { days: 1, label: '今日新增', short: '今日', since: 'daily' },
+  weekly: { days: 7, label: '本周新增', short: '本周', since: 'weekly' },
+  monthly: { days: 30, label: '本月新增', short: '本月', since: 'monthly' },
+  all: { days: 0, label: '累计 Star', short: '全部', since: null },
+};
+
+/** 合法窗口列表，供 API 校验与 UI 渲染复用 */
+export const TIME_WINDOWS: TimeWindow[] = ['daily', 'weekly', 'monthly', 'all'];
+
+/** 合法维度列表 */
+export const DIMENSIONS = ['star-delta', 'new-repos', 'language', 'topic', 'owner'] as const;
+
+/** 维度展示文案 */
+export const DIMENSION_LABELS: Record<string, string> = {
+  'star-delta': 'Star 增量',
+  'new-repos': '新星仓库',
+  language: '语言',
+  topic: '主题',
+  owner: '组织 / 作者',
+};
+
+/**
+ * 返回 N 天前的 UTC 日期（YYYY-MM-DD）。
+ * 使用 UTC 是为了让快照主键与 GitHub 的日期字段保持同一时区口径。
+ */
+export function daysAgo(days: number, from = new Date()): string {
+  const d = new Date(from);
+  d.setUTCDate(d.getUTCDate() - days);
+  return d.toISOString().slice(0, 10);
+}
+
+/** 今天的 UTC 日期（YYYY-MM-DD），用作快照主键 */
+export function todayUtc(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+/** 判断字符串是否为合法时间窗口 */
+export function isTimeWindow(value: string | undefined | null): value is TimeWindow {
+  return !!value && (TIME_WINDOWS as string[]).includes(value);
+}
+
+/** 数字格式化：1234 -> 1.2k，1234567 -> 1.2m */
+export function formatCount(value: number): string {
+  if (!Number.isFinite(value)) return '—';
+  const abs = Math.abs(value);
+  if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}m`;
+  if (abs >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
+  return String(Math.round(value));
+}
+
+/** 带千分位的整数格式化 */
+export function formatInt(value: number): string {
+  if (!Number.isFinite(value)) return '—';
+  return new Intl.NumberFormat('en-US').format(Math.round(value));
+}
+
+/** 相对时间文案（中文，仅用于展示） */
+export function formatRelativeTime(iso: string): string {
+  const then = new Date(iso).getTime();
+  if (Number.isNaN(then)) return '未知';
+  const diff = Date.now() - then;
+  const minutes = Math.floor(diff / 60_000);
+  if (minutes < 1) return '刚刚';
+  if (minutes < 60) return `${minutes} 分钟前`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  return `${Math.floor(hours / 24)} 天前`;
+}
+
+/** 合并 className，过滤假值 */
+export function cn(...classes: Array<string | false | null | undefined>): string {
+  return classes.filter(Boolean).join(' ');
+}

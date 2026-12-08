@@ -1,0 +1,103 @@
+import { NextResponse } from 'next/server';
+import { z } from 'zod';
+import { getDashboardData, InvalidQueryError } from '@/lib/rankings/service';
+import type { DashboardParams } from '@/lib/rankings/service';
+import type { RankingDimension, TimeWindow } from '@/lib/types';
+import { DIMENSIONS, TIME_WINDOWS } from '@/lib/utils';
+
+/** 使用 Node 运行时：service 依赖 better-sqlite3 原生模块 */
+export const runtime = 'nodejs';
+/** 榜单随上游数据变化，禁用静态缓存 */
+export const dynamic = 'force-dynamic';
+
+/** 合法窗口；单独声明为字面量元组，便于 zod 推导枚举类型 */
+const windowSchema = z.enum(['daily', 'weekly', 'monthly', 'all']);
+/** 合法维度；与 DIMENSIONS 保持同源（此处重复声明是为了拿到字面量类型） */
+const dimensionSchema = z.enum(['star-delta', 'new-repos', 'language', 'topic', 'owner']);
+
+/** 文本筛选参数：去除首尾空白，空串视为未提供 */
+const textSchema = z.string().trim().min(1).max(128);
+
+/**
+ * limit 校验：
+ * - 非法数字回退为 20（避免用户输入导致 500）；
+ * - 超出范围收敛到 [1, 50]，符合 spec「limit=200 回显 50」的要求。
+ */
+const limitSchema = z.coerce
+  .number()
+  .int()
+  .catch(20)
+  .transform((value) => Math.min(Math.max(value, 1), 50));
+
+/** 把可能为空白的查询参数转换为 undefined */
+function optionalText(value: string | null): string | undefined {
+  if (value == null) return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** 400 响应：附带合法取值，方便调用方自诊断 */
+function badRequest(message: string): NextResponse {
+  return NextResponse.json(
+    { error: message, validWindows: TIME_WINDOWS, validDimensions: DIMENSIONS },
+    { status: 400 },
+  );
+}
+
+/**
+ * GET /api/rankings
+ * 查询参数：window / dimension / language / topic / keyword / limit。
+ * 非法 window 或 dimension 返回 400；上游失败会降级为空数据集但仍返回 200。
+ */
+export async function GET(request: Request): Promise<NextResponse> {
+  const { searchParams } = new URL(request.url);
+
+  const windowParam = optionalText(searchParams.get('window'));
+  const dimensionParam = optionalText(searchParams.get('dimension'));
+
+  // 手工校验 window/dimension：错误信息要能列出合法值，比默认的 zod 报错更可读
+  if (windowParam && !windowSchema.safeParse(windowParam).success) {
+    return badRequest(`非法 window "${windowParam}"，合法值：${TIME_WINDOWS.join(', ')}`);
+  }
+  if (dimensionParam && !dimensionSchema.safeParse(dimensionParam).success) {
+    return badRequest(`非法 dimension "${dimensionParam}"，合法值：${DIMENSIONS.join(', ')}`);
+  }
+
+  const languageParam = optionalText(searchParams.get('language'));
+  const topicParam = optionalText(searchParams.get('topic'));
+  const keywordParam = optionalText(searchParams.get('keyword'));
+
+  // 文本参数做长度校验，防止超长输入进入上游查询
+  for (const [name, value] of [
+    ['language', languageParam],
+    ['topic', topicParam],
+    ['keyword', keywordParam],
+  ] as const) {
+    if (value != null && !textSchema.safeParse(value).success) {
+      return badRequest(`非法 ${name}：长度必须在 1 到 128 个字符之间`);
+    }
+  }
+
+  const parsedLimit = limitSchema.safeParse(searchParams.get('limit') ?? undefined);
+
+  try {
+    // 上面的校验已保证 window/dimension 合法，这里只需做类型收窄
+    const params: DashboardParams = {
+      window: windowParam as TimeWindow | undefined,
+      dimension: dimensionParam as RankingDimension | undefined,
+      language: languageParam,
+      topic: topicParam,
+      keyword: keywordParam,
+      limit: parsedLimit.success ? parsedLimit.data : undefined,
+    };
+    const data = await getDashboardData(params);
+    return NextResponse.json(data);
+  } catch (error) {
+    if (error instanceof InvalidQueryError) {
+      return badRequest(error.message);
+    }
+    console.error('[api/rankings] 生成榜单失败：', error);
+    const detail = error instanceof Error ? error.message : String(error);
+    return NextResponse.json({ error: '生成榜单失败', detail }, { status: 500 });
+  }
+}

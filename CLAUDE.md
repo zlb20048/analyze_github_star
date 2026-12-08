@@ -116,6 +116,8 @@ GitHub Search API ──────────────► src/lib/github/s
 | `open-next.config.ts` | `defineCloudflareConfig({})`，未启用 ISR/增量缓存 |
 | `next.config.ts` | 顶层调用 `initOpenNextCloudflareForDev()`，让 `next dev` 也能拿到本地 D1 绑定 |
 
+界面（控制台连 GitHub 自动构建）部署的完整步骤见 `docs/deploy-cloudflare-dashboard.md`：构建命令必须是 `npx opennextjs-cloudflare build`，且**不能用 Cloudflare 的 Next.js 预设**（那是 Pages + next-on-pages，只支持到 Next 15.5）。
+
 要点：
 
 - **`scheduled` 必须走 `openNextWorker.fetch(...)`，不能用全局 `fetch`**：D1 绑定与 `getCloudflareContext()` 依赖 OpenNext 建立的 AsyncLocalStorage 上下文；`global_fetch_strictly_public` 也禁止 Worker 回环请求自己的公网域名。Cron 串行跑 daily/weekly/monthly，单窗口失败只记日志。

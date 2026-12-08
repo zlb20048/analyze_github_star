@@ -117,6 +117,10 @@ PULSE_URL=http://localhost:4000 npm run snapshot   # 也可以用环境变量
 
 ## 部署到 Cloudflare
 
+**不想用命令行？** 用控制台连接 GitHub 仓库即可自动构建部署，完整步骤（含 D1 创建、构建命令、密钥、Cron、排错对照表）见 [`docs/deploy-cloudflare-dashboard.md`](docs/deploy-cloudflare-dashboard.md)。
+
+命令行方式：
+
 ```bash
 npx wrangler login                       # 只需一次
 npx wrangler d1 create github-pulse      # 记下返回的 database_id

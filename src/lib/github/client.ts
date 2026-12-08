@@ -35,6 +35,24 @@ export class TimeoutError extends Error {
   }
 }
 
+/**
+ * 上游返回非 2xx（且不是限流）时的错误。
+ *
+ * 为什么要把状态码带在错误上：详情类接口需要区分「仓库不存在（404）」与
+ * 「上游故障（500/502）」，前者应回 404、后者应保留旧数据并降级；
+ * 只靠错误文本匹配状态码既脆弱又容易误判。
+ */
+export class UpstreamStatusError extends Error {
+  /** 上游 HTTP 状态码 */
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'UpstreamStatusError';
+    this.status = status;
+  }
+}
+
 /** 简单的信号量，限制同时进行的上游请求数量 */
 let active = 0;
 interface QueueEntry {
@@ -146,7 +164,7 @@ export async function ghFetch(url: string, init?: RequestInit): Promise<Response
     throw new RateLimitError(`GitHub API rate limited (status ${res.status}, remaining ${remaining ?? 'unknown'})`);
   }
   if (!res.ok) {
-    throw new Error(`GitHub API error ${res.status} for ${url}`);
+    throw new UpstreamStatusError(res.status, `GitHub API error ${res.status} for ${url}`);
   }
   return res;
 }
@@ -155,6 +173,21 @@ export async function ghFetch(url: string, init?: RequestInit): Promise<Response
 export async function ghJson<T>(url: string): Promise<T> {
   const res = await ghFetch(url);
   return (await res.json()) as T;
+}
+
+/**
+ * GET JSON，404 时返回 null 而不是抛错。
+ *
+ * 只用于「单个资源详情」类接口：那里 404 是业务语义的一部分（资源不存在），
+ * 而限流、超时、5xx 仍然照常抛出，交给上层做降级或报错。
+ */
+export async function ghJsonOrNull<T>(url: string): Promise<T | null> {
+  try {
+    return await ghJson<T>(url);
+  } catch (error) {
+    if (error instanceof UpstreamStatusError && error.status === 404) return null;
+    throw error;
+  }
 }
 
 /**

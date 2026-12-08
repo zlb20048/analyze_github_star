@@ -17,6 +17,7 @@ import {
   TitleComponent,
   TooltipComponent,
 } from 'echarts/components';
+import { LegacyGridContainLabel } from 'echarts/features';
 import { CanvasRenderer } from 'echarts/renderers';
 import { useTheme } from 'next-themes';
 import type { ComposeOption, EChartsType } from 'echarts/core';
@@ -54,6 +55,13 @@ echarts.use([
   TitleComponent,
   TooltipComponent,
   CanvasRenderer,
+  /*
+   * ECharts 6 把 grid.containLabel 标记为历史 API，未注册对应特性时会在控制台
+   * 打印 "[ECharts] Specified `grid.containLabel` but no `use(LegacyGridContainLabel)`"，
+   * 并让 Next 开发徽标显示「1 Issue」。本项目各图表都用 containLabel 自动留白，
+   * 因此显式注册这个兼容特性；将来若全部迁移到 grid.outerBounds 可移除。
+   */
+  LegacyGridContainLabel,
 ]);
 
 /**
@@ -151,35 +159,37 @@ const THEME_NAMES: Record<ChartThemeMode, string> = {
  * 统一由这里兜底。这样切换主题时只需重建实例，不必逐个修改 option。
  */
 function createTheme(tokens: ChartTokens): Record<string, unknown> {
+  // 图表内字号统一在主题里抬高：默认 ECharts 的 12px 中文刻度在大屏上偏小，
+  // 卡片放大到两列后文字最多、最需要可读性，因此刻度 12px、图例 12px、提示框 13px。
   const axisCommon = {
     axisLine: { lineStyle: { color: tokens.axis } },
     axisTick: { lineStyle: { color: tokens.axis } },
-    axisLabel: { color: tokens.muted },
+    axisLabel: { color: tokens.muted, fontSize: 12 },
     splitLine: { lineStyle: { color: tokens.splitLine } },
-    nameTextStyle: { color: tokens.muted },
+    nameTextStyle: { color: tokens.muted, fontSize: 12 },
   };
 
   return {
     color: tokens.palette,
     backgroundColor: 'transparent',
-    textStyle: { color: tokens.muted },
+    textStyle: { color: tokens.muted, fontSize: 12 },
     title: {
-      textStyle: { color: tokens.text },
-      subtextStyle: { color: tokens.muted },
+      textStyle: { color: tokens.text, fontSize: 15 },
+      subtextStyle: { color: tokens.muted, fontSize: 12 },
     },
-    legend: { textStyle: { color: tokens.muted } },
+    legend: { textStyle: { color: tokens.muted, fontSize: 12 }, itemGap: 12 },
     tooltip: {
       backgroundColor: tokens.tooltipBg,
       borderColor: tokens.tooltipBorder,
       borderWidth: 1,
-      textStyle: { color: tokens.tooltipText },
+      textStyle: { color: tokens.tooltipText, fontSize: 13 },
     },
     categoryAxis: axisCommon,
     valueAxis: axisCommon,
     logAxis: axisCommon,
     timeAxis: axisCommon,
     radar: {
-      axisName: { color: tokens.muted },
+      axisName: { color: tokens.muted, fontSize: 12 },
       splitLine: { lineStyle: { color: tokens.splitLine } },
       splitArea: { areaStyle: { color: ['transparent', 'transparent'] } },
     },

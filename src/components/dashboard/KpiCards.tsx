@@ -32,9 +32,9 @@ export function KpiCards({ totals, coverageDays, loading, window }: KpiCardsProp
     return (
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         {Array.from({ length: 5 }).map((_, i) => (
-          <div key={i} className="glass-card rounded-xl px-4 py-3">
-            <div className="skeleton h-3 w-16 rounded" />
-            <div className="skeleton mt-3 h-6 w-20 rounded" />
+          <div key={i} className="glass-card rounded-xl px-5 py-4">
+            <div className="skeleton h-3.5 w-16 rounded" />
+            <div className="skeleton mt-3 h-8 w-24 rounded" />
           </div>
         ))}
       </div>
@@ -76,12 +76,12 @@ export function KpiCards({ totals, coverageDays, loading, window }: KpiCardsProp
       {items.map((item) => (
         <div
           key={item.key}
-          className="glass-card rounded-xl px-4 py-3 transition hover:border-line-strong"
+          className="glass-card rounded-xl px-5 py-4 transition hover:border-line-strong"
         >
-          <p className="text-[11px] font-medium text-muted">{item.label}</p>
+          <p className="text-[13px] font-medium text-muted">{item.label}</p>
           <p
             className={cn(
-              'mt-1 font-mono text-xl font-semibold tabular-nums',
+              'mt-1.5 font-mono text-3xl font-semibold tabular-nums leading-none',
               item.tone === 'positive' && 'text-success',
               item.tone === 'negative' && 'text-danger',
             )}
@@ -89,7 +89,7 @@ export function KpiCards({ totals, coverageDays, loading, window }: KpiCardsProp
             {item.value}
           </p>
           {item.hint ? (
-            <p className="mt-0.5 truncate text-[10px] text-faint">{item.hint}</p>
+            <p className="mt-1.5 truncate text-xs text-faint">{item.hint}</p>
           ) : null}
         </div>
       ))}

@@ -35,6 +35,15 @@ export function AgeScatterChart({ repos, height = 380, className }: AgeScatterCh
   const { tokens } = useChartTokens();
   const { points, excluded } = useMemo(() => buildAgeScatter(repos), [repos]);
 
+  /*
+   * 单位自适应：热门榜单里的仓库常常只有几天大，横轴若固定用「年」，
+   * 刻度会变成 0.005 / 0.01 这类小数，读者根本换算不出天数。
+   * 因此当最大年龄不足 1 年时整条轴改用「天」，刻度与提示框同步换算。
+   */
+  const maxAgeYears = points.reduce((max, point) => Math.max(max, point.ageYears), 0);
+  const useDays = maxAgeYears < 1;
+  /* 内部数据始终以「年」为单位，只在展示层换算成天，避免影响散点位置与转换层单测 */
+
   // 只保留有数据的分组，避免图例出现空档位
   const groups = useMemo(
     () =>
@@ -48,7 +57,7 @@ export function AgeScatterChart({ repos, height = 380, className }: AgeScatterCh
   const option = useMemo<ChartOption>(() => {
     return {
       grid: { left: 8, right: 24, top: 40, bottom: 56, containLabel: true },
-      legend: { type: 'scroll', bottom: 0, itemWidth: 10, itemHeight: 10 },
+      legend: { type: 'scroll', bottom: 0, itemWidth: 12, itemHeight: 12 },
       tooltip: {
         trigger: 'item',
         formatter: (params: unknown) => {
@@ -59,7 +68,7 @@ export function AgeScatterChart({ repos, height = 380, className }: AgeScatterCh
           return [
             `<strong>${point.fullName}</strong>`,
             `创建日期：${point.createdAt.slice(0, 10)}`,
-            `年龄：${point.ageYears.toFixed(1)} 年`,
+            `年龄：${useDays ? `${Math.round(point.ageYears * 365)} 天` : `${point.ageYears.toFixed(1)} 年`}`,
             `Star：${formatInt(point.stars)}`,
             `窗口增量：${point.delta === null ? '数据不足' : formatDelta(point.delta)}`,
           ].join('<br/>');
@@ -67,12 +76,18 @@ export function AgeScatterChart({ repos, height = 380, className }: AgeScatterCh
       },
       xAxis: {
         type: 'value',
-        name: '仓库年龄（年）',
+        name: useDays ? '仓库年龄（天）' : '仓库年龄（年）',
         nameLocation: 'middle',
         nameGap: 30,
         nameTextStyle: { color: tokens.muted },
         min: 0,
-        axisLabel: { formatter: (value: unknown) => `${Number(value)}` },
+        axisLabel: {
+          // 刻度与提示框共用同一换算规则，避免轴上写「天」而悬浮提示写「年」
+          formatter: (value: unknown) => {
+            const years = Number(value);
+            return `${useDays ? Math.round(years * 365) : Math.round(years * 10) / 10}`;
+          },
+        },
       },
       yAxis: {
         type: 'log',
@@ -98,7 +113,7 @@ export function AgeScatterChart({ repos, height = 380, className }: AgeScatterCh
         emphasis: { focus: 'series' },
       })),
     };
-  }, [groups, tokens]);
+  }, [groups, tokens, useDays]);
 
   if (points.length === 0) {
     return (

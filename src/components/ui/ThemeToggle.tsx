@@ -32,19 +32,19 @@ export function ThemeToggle({ className }: ThemeToggleProps) {
       title={isDark ? '切换到亮色主题' : '切换到暗色主题'}
       onClick={() => setTheme(isDark ? 'light' : 'dark')}
       className={cn(
-        'focus-ring inline-flex size-9 items-center justify-center rounded-lg border border-line bg-surface/60 text-muted transition hover:border-line-strong hover:text-ink',
+        'focus-ring inline-flex size-10 items-center justify-center rounded-lg border border-line bg-surface/60 text-muted transition hover:border-line-strong hover:text-ink',
         className,
       )}
     >
       {mounted ? (
         isDark ? (
-          <SunIcon className="size-4" />
+          <SunIcon className="size-[18px]" />
         ) : (
-          <MoonIcon className="size-4" />
+          <MoonIcon className="size-[18px]" />
         )
       ) : (
         // 占位保持按钮尺寸稳定，避免挂载后工具栏跳动
-        <span className="size-4" aria-hidden />
+        <span className="size-[18px]" aria-hidden />
       )}
     </button>
   );

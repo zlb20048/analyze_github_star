@@ -30,32 +30,32 @@ function chartLoading(height: number): () => ReactNode {
 
 const DeltaBarChart = dynamic(
   () => import('@/components/charts/DeltaBarChart').then((m) => m.DeltaBarChart),
-  { ssr: false, loading: chartLoading(360) },
+  { ssr: false, loading: chartLoading(480) },
 ) as ComponentType<import('@/components/charts/DeltaBarChart').DeltaBarChartProps>;
 
 const LanguageDonutChart = dynamic(
   () => import('@/components/charts/LanguageDonutChart').then((m) => m.LanguageDonutChart),
-  { ssr: false, loading: chartLoading(360) },
+  { ssr: false, loading: chartLoading(480) },
 ) as ComponentType<import('@/components/charts/LanguageDonutChart').LanguageDonutChartProps>;
 
 const StarHistogramChart = dynamic(
   () => import('@/components/charts/StarHistogramChart').then((m) => m.StarHistogramChart),
-  { ssr: false, loading: chartLoading(360) },
+  { ssr: false, loading: chartLoading(420) },
 ) as ComponentType<import('@/components/charts/StarHistogramChart').StarHistogramChartProps>;
 
 const AgeScatterChart = dynamic(
   () => import('@/components/charts/AgeScatterChart').then((m) => m.AgeScatterChart),
-  { ssr: false, loading: chartLoading(380) },
+  { ssr: false, loading: chartLoading(420) },
 ) as ComponentType<import('@/components/charts/AgeScatterChart').AgeScatterChartProps>;
 
 const TrendAreaChart = dynamic(
   () => import('@/components/charts/TrendAreaChart').then((m) => m.TrendAreaChart),
-  { ssr: false, loading: chartLoading(320) },
+  { ssr: false, loading: chartLoading(360) },
 ) as ComponentType<import('@/components/charts/TrendAreaChart').TrendAreaChartProps>;
 
 const CompareRadarChart = dynamic(
   () => import('@/components/charts/CompareRadarChart').then((m) => m.CompareRadarChart),
-  { ssr: false, loading: chartLoading(320) },
+  { ssr: false, loading: chartLoading(360) },
 ) as ComponentType<import('@/components/charts/CompareRadarChart').CompareRadarChartProps>;
 
 /** 单个图表卡片的外壳：标题 + 可选说明 + 图表本体 */
@@ -69,10 +69,10 @@ function ChartCard({
   children: ReactNode;
 }) {
   return (
-    <div className="glass-card rounded-xl p-4">
-      <div className="mb-1 flex items-baseline justify-between gap-2">
-        <h3 className="text-sm font-semibold text-ink">{title}</h3>
-        {hint ? <span className="text-[11px] text-faint">{hint}</span> : null}
+    <div className="glass-card rounded-xl p-5">
+      <div className="mb-2 flex items-baseline justify-between gap-2">
+        <h3 className="text-base font-semibold text-ink">{title}</h3>
+        {hint ? <span className="text-xs text-faint">{hint}</span> : null}
       </div>
       {children}
     </div>
@@ -103,7 +103,7 @@ function QuickRepoList({
           type="button"
           onClick={() => onOpenDetail(repo.fullName)}
           title={`查看 ${repo.fullName} 详情`}
-          className="focus-ring rounded-full border border-line bg-surface/50 px-2.5 py-1 text-[11px] text-muted transition hover:border-accent/40 hover:text-accent"
+          className="focus-ring rounded-full border border-line bg-surface/50 px-3 py-1.5 text-xs text-muted transition hover:border-accent/40 hover:text-accent"
         >
           {repo.fullName}
         </button>
@@ -122,37 +122,41 @@ export interface ChartsGridProps {
 }
 
 /**
- * 图表网格：桌面 2–3 列，移动单列（由外层容器的 grid 类控制）。
- * 每张图表下方附带可点击的快捷仓库列表，用于打开详情抽屉。
+ * 图表网格：桌面固定两列、移动单列。
+ *
+ * 为什么不再用三列：1440px 容器下三列时每张卡片仅约 440px 宽，
+ * 坐标轴刻度、图例与中文标签会被压到 10–11px，实际阅读很吃力、观感嘈杂。
+ * 两列后每张卡片约 700px，图表可以给到 400px 高度，轴标签与图例都能用
+ * 12–13px，信息密度下降但可读性明显提升——仪表盘是「看」而不是「塞」。
  */
 export function ChartsGrid({ data, trendPoints, trendRepoName, onOpenDetail }: ChartsGridProps) {
   const topDelta = data.items.slice(0, 20);
   const topForTrend = data.items.slice(0, 6);
 
   return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
+    <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
       <ChartCard title="Star 增量 Top 20" hint={data.window === 'all' ? '累计' : '窗口内'}>
-        <DeltaBarChart repos={topDelta} limit={20} height={360} />
+        <DeltaBarChart repos={topDelta} limit={20} height={480} />
         <QuickRepoList repos={topDelta.slice(0, 8)} onOpenDetail={onOpenDetail} />
       </ChartCard>
 
       <ChartCard title="语言分布">
-        <LanguageDonutChart stats={data.languages} height={360} />
+        <LanguageDonutChart stats={data.languages} height={480} />
       </ChartCard>
 
       <ChartCard title="Star 区间分布">
-        <StarHistogramChart repos={data.items} height={360} />
+        <StarHistogramChart repos={data.items} height={420} />
       </ChartCard>
 
       <ChartCard title="仓库年龄 vs Star">
-        <AgeScatterChart repos={data.items} height={380} />
+        <AgeScatterChart repos={data.items} height={420} />
       </ChartCard>
 
       <ChartCard
         title="历史趋势"
         hint={trendRepoName ?? undefined}
       >
-        <TrendAreaChart points={trendPoints} height={320} />
+        <TrendAreaChart points={trendPoints} height={360} />
         {/* 快捷列表始终展示：点击可跳转到该仓库详情查看其完整历史，
             而不是就地替换本卡片的曲线（避免引入额外的联动状态） */}
         <QuickRepoList repos={topForTrend} onOpenDetail={onOpenDetail} />
@@ -162,9 +166,9 @@ export function ChartsGrid({ data, trendPoints, trendRepoName, onOpenDetail }: C
         <CompareRadarChart
           primary={data.items[0] ?? null}
           secondary={data.items[1] ?? null}
-          height={320}
+          height={360}
         />
-        <p className="mt-2 text-[11px] text-faint">
+        <p className="mt-2 text-xs leading-relaxed text-faint">
           展示当前榜单前两名的综合对比：{formatInt(data.items[0]?.stars ?? 0)} vs{' '}
           {formatInt(data.items[1]?.stars ?? 0)} star · 增量{' '}
           {formatDelta(data.items[0]?.delta ?? 0)} vs {formatDelta(data.items[1]?.delta ?? 0)}

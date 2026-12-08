@@ -170,9 +170,9 @@ export function FilterBar({ value, languageOptions, onChange, onClear }: FilterB
   });
 
   return (
-    <div className="glass-card flex flex-wrap items-center gap-2 rounded-xl px-3 py-2.5">
-      <span className="hidden items-center gap-1.5 text-xs font-medium text-muted sm:flex">
-        <FilterIcon className="size-3.5" />
+    <div className="glass-card flex flex-wrap items-center gap-2.5 rounded-xl px-4 py-3 sm:px-5">
+      <span className="hidden items-center gap-1.5 text-[13px] font-medium text-muted sm:flex">
+        <FilterIcon className="size-4" />
         筛选
       </span>
 
@@ -185,7 +185,7 @@ export function FilterBar({ value, languageOptions, onChange, onClear }: FilterB
           setLanguageDraft(next);
           onChange({ language: next });
         }}
-        className="focus-ring h-8 rounded-lg border border-line bg-surface/70 px-2 text-xs text-ink outline-none"
+        className="focus-ring h-9 rounded-lg border border-line bg-surface/70 px-2.5 text-sm text-ink outline-none"
       >
         <option value="">全部语言</option>
         {languageOptions.map((lang) => (
@@ -204,11 +204,11 @@ export function FilterBar({ value, languageOptions, onChange, onClear }: FilterB
           setTopicDraft(next);
           scheduleCommit('topic', next);
         }}
-        className="focus-ring h-8 w-28 rounded-lg border border-line bg-surface/70 px-2 text-xs text-ink outline-none placeholder:text-faint"
+        className="focus-ring h-9 w-32 rounded-lg border border-line bg-surface/70 px-2.5 text-sm text-ink outline-none placeholder:text-faint"
       />
 
       <div className="relative">
-        <SearchIcon className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-faint" />
+        <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-faint" />
         <input
           aria-label="按关键词搜索仓库名或描述"
           placeholder="搜索仓库 / 描述"
@@ -218,7 +218,7 @@ export function FilterBar({ value, languageOptions, onChange, onClear }: FilterB
             setKeywordDraft(next);
             scheduleCommit('keyword', next);
           }}
-          className="focus-ring h-8 w-40 rounded-lg border border-line bg-surface/70 py-1 pl-7 pr-2 text-xs text-ink outline-none placeholder:text-faint sm:w-52"
+          className="focus-ring h-9 w-44 rounded-lg border border-line bg-surface/70 py-1 pl-9 pr-3 text-sm text-ink outline-none placeholder:text-faint sm:w-60"
         />
       </div>
 
@@ -237,7 +237,7 @@ export function FilterBar({ value, languageOptions, onChange, onClear }: FilterB
             setLanguageDraft('');
             onClear();
           }}
-          className="focus-ring ml-auto rounded-lg border border-line px-2.5 py-1.5 text-xs font-medium text-muted transition hover:border-danger/40 hover:text-danger"
+          className="focus-ring ml-auto h-9 rounded-lg border border-line px-3 text-[13px] font-medium text-muted transition hover:border-danger/40 hover:text-danger"
         >
           清除筛选
         </button>

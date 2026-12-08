@@ -16,13 +16,13 @@ export interface EmptyStateProps {
 export function EmptyState({ title, description, actionLabel, onAction }: EmptyStateProps) {
   return (
     <div className="glass-card flex flex-col items-center justify-center gap-2 rounded-xl px-6 py-12 text-center">
-      <p className="text-sm font-medium text-ink">{title}</p>
-      {description ? <p className="max-w-sm text-xs text-muted">{description}</p> : null}
+      <p className="text-base font-medium text-ink">{title}</p>
+      {description ? <p className="max-w-md text-sm leading-relaxed text-muted">{description}</p> : null}
       {actionLabel && onAction ? (
         <button
           type="button"
           onClick={onAction}
-          className="focus-ring mt-2 rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-accent transition hover:border-accent/40"
+          className="focus-ring mt-2 h-9 rounded-lg border border-line px-3.5 text-[13px] font-medium text-accent transition hover:border-accent/40"
         >
           {actionLabel}
         </button>
@@ -51,17 +51,17 @@ export interface ErrorStateProps {
 export function ErrorState({ message, lastSuccessAt, onRetry, title = '加载失败' }: ErrorStateProps) {
   return (
     <div className="glass-card flex flex-col items-center justify-center gap-2 rounded-xl px-6 py-12 text-center">
-      <p className="text-sm font-medium text-danger">{title}</p>
-      <p className="max-w-sm text-xs text-muted">{message}</p>
+      <p className="text-base font-medium text-danger">{title}</p>
+      <p className="max-w-md text-sm leading-relaxed text-muted">{message}</p>
       {lastSuccessAt ? (
-        <p className="text-[11px] text-faint">
+        <p className="text-xs text-faint">
           上次成功获取于 {formatRelativeTime(lastSuccessAt)}
         </p>
       ) : null}
       <button
         type="button"
         onClick={onRetry}
-        className="focus-ring mt-2 rounded-lg bg-gradient-to-r from-accent to-accent-2 px-3.5 py-1.5 text-xs font-medium text-white"
+        className="focus-ring mt-2 h-9 rounded-lg bg-gradient-to-r from-accent to-accent-2 px-4 text-[13px] font-medium text-white"
       >
         重试
       </button>
@@ -84,24 +84,24 @@ export function SkeletonBoard({ rows = 6 }: SkeletonBoardProps) {
     <div className="space-y-4">
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         {Array.from({ length: 5 }).map((_, i) => (
-          <div key={i} className="glass-card rounded-xl px-4 py-3">
-            <div className="skeleton h-3 w-14 rounded" />
-            <div className="skeleton mt-3 h-6 w-20 rounded" />
+          <div key={i} className="glass-card rounded-xl px-5 py-4">
+            <div className="skeleton h-3.5 w-14 rounded" />
+            <div className="skeleton mt-3 h-8 w-24 rounded" />
           </div>
         ))}
       </div>
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
-        {Array.from({ length: 3 }).map((_, i) => (
-          <div key={i} className="glass-card rounded-xl p-4">
-            <div className="skeleton h-4 w-24 rounded" />
-            <div className="skeleton mt-4 h-56 w-full rounded-lg" />
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        {Array.from({ length: 4 }).map((_, i) => (
+          <div key={i} className="glass-card rounded-xl p-5">
+            <div className="skeleton h-4 w-28 rounded" />
+            <div className="skeleton mt-4 h-[400px] w-full rounded-lg" />
           </div>
         ))}
       </div>
       <div className="glass-card overflow-hidden rounded-xl">
         {Array.from({ length: rows }).map((_, i) => (
-          <div key={i} className="flex items-center gap-3 border-b border-line/60 px-4 py-3 last:border-0">
-            <div className="skeleton size-7 shrink-0 rounded-full" />
+          <div key={i} className="flex items-center gap-3 border-b border-line/60 px-5 py-3.5 last:border-0">
+            <div className="skeleton size-8 shrink-0 rounded-full" />
             <div className="min-w-0 flex-1 space-y-1.5">
               <div className="skeleton h-3 w-1/3 rounded" />
               <div className="skeleton h-2.5 w-1/2 rounded" />

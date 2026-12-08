@@ -62,21 +62,21 @@ export function Toolbar({
   onSnapshot,
 }: ToolbarProps) {
   return (
-    <header className="glass-card sticky top-3 z-30 rounded-2xl px-4 py-3 sm:px-5">
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
+    <header className="glass-card sticky top-3 z-30 rounded-2xl px-4 py-4 sm:px-6">
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-3">
         {/* 品牌区 */}
         <div className="flex min-w-0 items-center gap-3">
-          <span className="relative flex size-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-accent to-accent-2 text-white shadow-lg shadow-accent/20">
-            <PulseIcon className="size-5" strokeWidth={2.2} />
+          <span className="relative flex size-11 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-accent to-accent-2 text-white shadow-lg shadow-accent/20">
+            <PulseIcon className="size-5.5" strokeWidth={2.2} />
           </span>
           <div className="min-w-0">
-            <h1 className="flex items-baseline gap-2 text-lg font-semibold tracking-tight">
+            <h1 className="flex items-baseline gap-2 text-xl font-semibold tracking-tight">
               <span className="gradient-text">GitHub Pulse</span>
-              <span className="hidden text-xs font-normal text-faint sm:inline">
+              <span className="hidden text-sm font-normal text-faint sm:inline">
                 热度仪表盘
               </span>
             </h1>
-            <p className="truncate text-[11px] text-muted">
+            <p className="truncate text-[13px] text-muted">
               {WINDOWS[window].label} · 热门样本与历史快照
             </p>
           </div>
@@ -98,7 +98,7 @@ export function Toolbar({
                   aria-pressed={active}
                   onClick={() => onWindowChange(item)}
                   className={cn(
-                    'focus-ring whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition',
+                    'focus-ring whitespace-nowrap rounded-lg px-3.5 py-2 text-[13px] font-medium transition',
                     active
                       ? 'bg-gradient-to-r from-accent to-accent-2 text-white shadow-sm shadow-accent/25'
                       : 'text-muted hover:bg-surface hover:text-ink',
@@ -127,7 +127,7 @@ export function Toolbar({
                   aria-pressed={active}
                   onClick={() => onDimensionChange(item)}
                   className={cn(
-                    'focus-ring whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition',
+                    'focus-ring whitespace-nowrap rounded-lg px-3 py-2 text-[13px] font-medium transition',
                     active
                       ? 'bg-accent-soft text-accent'
                       : 'text-muted hover:bg-surface hover:text-ink',
@@ -147,26 +147,26 @@ export function Toolbar({
             但「上次更新于」与过期提示是规格要求的常驻状态信息，不应该只有桌面端能看到；
             窄屏改为单独占一行左对齐，避免和右侧按钮挤在一起换行错位。
           */}
-          <div className="mr-1 w-full text-left text-[11px] leading-tight text-muted sm:order-none sm:w-auto sm:text-right">
+          <div className="mr-1 w-full text-left text-xs leading-relaxed text-muted sm:order-none sm:w-auto sm:text-right">
             {upstreamDown ? (
               // 上游完全不可用：不能再用绿色「实时」误导用户，直接给出故障徽标，
               // 具体的重试入口交给页面主体的 ErrorState，这里只负责状态可见性。
-              <span className="inline-flex items-center gap-1 rounded-full bg-danger/10 px-2 py-0.5 font-medium text-danger">
-                <AlertIcon className="size-3" />
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-danger/10 px-2.5 py-1 font-medium text-danger">
+                <AlertIcon className="size-3.5" />
                 上游异常
               </span>
             ) : stale ? (
               // 规格要求过期提示为完整一句「数据可能已过期 · 上次更新于 <时间>」，
               // 不拆成徽标 + 时间两行，避免用户只看到徽标而忽略具体时间。
               <span
-                className="inline-flex items-center gap-1 rounded-full bg-warning/10 px-2 py-0.5 font-medium text-warning"
+                className="inline-flex items-center gap-1.5 rounded-full bg-warning/10 px-2.5 py-1 font-medium text-warning"
                 title={
                   updatedAt
                     ? new Date(updatedAt).toLocaleString('zh-CN', { hour12: false })
                     : undefined
                 }
               >
-                <AlertIcon className="size-3" />
+                <AlertIcon className="size-3.5" />
                 数据可能已过期 · 上次更新于{' '}
                 <span className="font-mono">
                   {updatedAt ? formatRelativeTime(updatedAt) : '未知'}
@@ -175,7 +175,7 @@ export function Toolbar({
             ) : (
               <>
                 <div className="flex items-center justify-start gap-1.5 sm:justify-end">
-                  <span className="inline-flex items-center gap-1 rounded-full bg-success/10 px-2 py-0.5 font-medium text-success">
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-success/10 px-2.5 py-1 font-medium text-success">
                     <span className="size-1.5 rounded-full bg-success" />
                     实时
                   </span>
@@ -203,9 +203,9 @@ export function Toolbar({
             disabled={loading}
             aria-label="刷新榜单数据"
             title="刷新榜单数据"
-            className="focus-ring inline-flex size-9 items-center justify-center rounded-lg border border-line bg-surface/60 text-muted transition hover:border-line-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+            className="focus-ring inline-flex size-10 items-center justify-center rounded-lg border border-line bg-surface/60 text-muted transition hover:border-line-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
           >
-            <RefreshIcon className={cn('size-4', loading && 'animate-spin')} />
+            <RefreshIcon className={cn('size-[18px]', loading && 'animate-spin')} />
           </button>
 
           <button
@@ -213,9 +213,9 @@ export function Toolbar({
             onClick={onSnapshot}
             disabled={snapshotting}
             title="抓取当前榜单并写入本地快照"
-            className="focus-ring inline-flex h-9 items-center gap-1.5 rounded-lg border border-line bg-surface/60 px-3 text-xs font-medium text-muted transition hover:border-line-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+            className="focus-ring inline-flex h-10 items-center gap-1.5 rounded-lg border border-line bg-surface/60 px-3.5 text-[13px] font-medium text-muted transition hover:border-line-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
           >
-            <CameraIcon className={cn('size-4', snapshotting && 'animate-pulse')} />
+            <CameraIcon className={cn('size-[18px]', snapshotting && 'animate-pulse')} />
             <span>{snapshotting ? '写入中…' : '快照'}</span>
           </button>
 

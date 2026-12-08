@@ -13,3 +13,6 @@ data/*.db-wal
 *.tsbuildinfo
 next-env.d.ts
 coverage/
+
+# 本地 UI 验收截图（cdp 脚本产物，不入库）
+.shots/

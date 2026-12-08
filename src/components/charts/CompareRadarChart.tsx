@@ -40,7 +40,7 @@ export function CompareRadarChart({
 
   const option = useMemo<ChartOption>(() => {
     return {
-      legend: { type: 'scroll', bottom: 0, itemWidth: 10, itemHeight: 10 },
+      legend: { type: 'scroll', bottom: 0, itemWidth: 12, itemHeight: 12 },
       tooltip: {
         trigger: 'item',
         formatter: (params: unknown) => {
@@ -61,7 +61,7 @@ export function CompareRadarChart({
         radius: '62%',
         splitNumber: 4,
         indicator: comparison.dimensions.map((name) => ({ name, max: 100 })),
-        axisName: { color: tokens.muted, fontSize: 11 },
+        axisName: { color: tokens.muted, fontSize: 12 },
       },
       series: [
         {

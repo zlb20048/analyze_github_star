@@ -47,7 +47,7 @@ export function StarHistogramChart({ repos, height = 360, className }: StarHisto
       xAxis: {
         type: 'category',
         data: bins.map((bin) => bin.label),
-        axisLabel: { interval: 0, fontSize: 11 },
+        axisLabel: { interval: 0, fontSize: 12 },
       },
       yAxis: {
         type: 'value',

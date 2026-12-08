@@ -6,7 +6,7 @@ import {
   recordSnapshots,
   upsertRepos,
 } from '../db';
-import { searchRepos } from '../github/search';
+import { RepoNotFoundError, fetchRepoDetail, searchRepos } from '../github/search';
 import { fetchTrending } from '../github/trending';
 import type {
   DashboardData,
@@ -475,22 +475,38 @@ export async function getDashboardData(params: DashboardParams = {}): Promise<Da
 }
 
 /**
+ * 详情补全的触发条件：库里完全没有该仓库，或记录明显是 Trending 占位数据
+ * （Trending 页面不提供 createdAt/pushedAt，入库时留空）。
+ * 只判断这两个字段而不是逐字段比较：它们为空基本等价于「这条记录没走完整 REST 抓取」。
+ */
+function needsDetailEnrichment(repo: RepoRecord | null): boolean {
+  if (!repo) return true;
+  return repo.createdAt === null || repo.pushedAt === null;
+}
+
+/**
  * 仓库详情。
- * 优先读本地 repos 表（离线也能用）；本地没有时回退到 Search 的 `repo:` 查询并回写数据库。
+ * 优先读本地 repos 表（离线也能用）；记录不完整（Trending 占位数据）时按需补一次
+ * `GET /repos/{owner}/{repo}` 的权威详情并回写，否则抽屉里「创建于/最近推送/许可证」永远是未知。
  * 历史曲线回看 90 天，但增量只在窗口范围内计算，避免把长周期差值当成短周期增量。
  */
 export async function getRepoDetail(fullName: string, windowParam?: string): Promise<RepoDetail | null> {
   const window = normaliseWindow(windowParam);
   let repo = getRepo(fullName);
 
-  if (!repo) {
+  if (needsDetailEnrichment(repo)) {
     try {
-      const result = await searchRepos({ q: `repo:${fullName}`, perPage: 1 });
-      repo = result.value[0] ?? null;
-      if (repo) upsertRepos([repo]);
+      const detail = await fetchRepoDetail(fullName);
+      upsertRepos([detail.value]);
+      // 重新读库而不是直接用 detail：upsert 可能触发字段合并规则，以库内结果为准
+      repo = getRepo(fullName) ?? detail.value;
     } catch (error) {
-      console.warn(`[service] 仓库详情感知失败（${fullName}）：`, error);
-      repo = null;
+      // 404 属于正常业务结果（上游没有这个仓库），不当作告警；其余失败打印出来便于排查
+      if (!(error instanceof RepoNotFoundError)) {
+        console.warn(`[service] 仓库详情补全失败（${fullName}）：`, error);
+      }
+      // 补全失败时，库里已有的 Trending 占位记录仍然可展示，细节缺失好过整个抽屉打不开
+      if (!repo) return null;
     }
   }
 

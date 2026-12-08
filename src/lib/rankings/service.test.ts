@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { RepoNotFoundError } from '../github/search';
 import type { CachedResult, RepoRecord, TrendingEntry } from '../types';
 import { daysAgo } from '../utils';
 import {
@@ -35,11 +36,20 @@ const dbMocks = vi.hoisted(() => ({
 const upstreamMocks = vi.hoisted(() => ({
   fetchTrending: vi.fn(),
   searchRepos: vi.fn(),
+  fetchRepoDetail: vi.fn(),
 }));
 
 vi.mock('../db', () => dbMocks);
 vi.mock('../github/trending', () => ({ fetchTrending: upstreamMocks.fetchTrending }));
-vi.mock('../github/search', () => ({ searchRepos: upstreamMocks.searchRepos }));
+// 保留真实导出：RepoNotFoundError 需要真实类，instanceof 才能生效
+vi.mock('../github/search', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../github/search')>();
+  return {
+    ...actual,
+    searchRepos: upstreamMocks.searchRepos,
+    fetchRepoDetail: upstreamMocks.fetchRepoDetail,
+  };
+});
 
 /** 构造上游缓存结果包装 */
 function cached<T>(value: T, stale = false): CachedResult<T> {
@@ -79,6 +89,8 @@ beforeEach(() => {
   dbMocks.getEarliestSnapshotDate.mockReturnValue(null);
   dbMocks.getRankAt.mockReturnValue(null);
   dbMocks.getRepo.mockReturnValue(null);
+  // 详情补全默认视为「上游查不到」：单个用例需要时自行改为成功返回
+  upstreamMocks.fetchRepoDetail.mockRejectedValue(new RepoNotFoundError('test/repo'));
 });
 
 describe('getDashboardData 参数校验', () => {
@@ -256,6 +268,45 @@ describe('仓库详情与历史', () => {
     upstreamMocks.searchRepos.mockRejectedValue(new Error('offline'));
 
     await expect(getRepoDetail('a/alpha')).resolves.toBeNull();
+  });
+
+  it('Trending 占位记录（createdAt 为空）会触发详情补全并回写数据库', async () => {
+    const placeholder = makeRepo({ fullName: 'a/alpha', stars: 1000 });
+    const enriched = makeRepo({
+      fullName: 'a/alpha',
+      stars: 1000,
+      createdAt: '2024-05-01T00:00:00Z',
+      pushedAt: '2026-12-07T00:00:00Z',
+    });
+    // 第一次读到占位记录，补全写库后第二次读到完整记录
+    dbMocks.getRepo.mockReturnValueOnce(placeholder).mockReturnValue(enriched);
+    upstreamMocks.fetchRepoDetail.mockResolvedValue(cached(enriched));
+
+    const detail = await getRepoDetail('a/alpha');
+
+    expect(upstreamMocks.fetchRepoDetail).toHaveBeenCalledWith('a/alpha');
+    expect(dbMocks.upsertRepos).toHaveBeenCalledWith([enriched]);
+    expect(detail?.repo).toEqual(enriched);
+  });
+
+  it('记录已完整（createdAt/pushedAt 齐全）时不再请求上游详情', async () => {
+    dbMocks.getRepo.mockReturnValue(
+      makeRepo({ fullName: 'a/alpha', createdAt: '2024-05-01T00:00:00Z', pushedAt: '2026-12-07T00:00:00Z' }),
+    );
+
+    await getRepoDetail('a/alpha');
+
+    expect(upstreamMocks.fetchRepoDetail).not.toHaveBeenCalled();
+  });
+
+  it('详情补全 404 但库里已有占位记录时，仍返回该记录而不是 404', async () => {
+    const placeholder = makeRepo({ fullName: 'a/alpha', stars: 42 });
+    dbMocks.getRepo.mockReturnValue(placeholder);
+
+    const detail = await getRepoDetail('a/alpha');
+
+    expect(detail?.repo.fullName).toBe('a/alpha');
+    expect(detail?.repo.stars).toBe(42);
   });
 
   it('无快照时详情的历史序列为空数组，增量标记不足', async () => {

@@ -495,7 +495,7 @@ export function DashboardView() {
     !!data && timeWindow !== 'all' && data.coverageDays < WINDOWS[timeWindow].days;
 
   return (
-    <div className="mx-auto flex max-w-[1440px] flex-col gap-4 px-3 py-4 sm:px-5 sm:py-5">
+    <div className="mx-auto flex max-w-[1440px] flex-col gap-5 px-4 py-5 sm:px-6 sm:py-6">
       <Toolbar
         window={timeWindow}
         dimension={dimension}
@@ -511,7 +511,7 @@ export function DashboardView() {
       />
 
       {coverageInsufficient && data ? (
-        <div className="glass-card flex items-start gap-2 rounded-xl px-4 py-2.5 text-xs text-muted">
+        <div className="glass-card flex items-start gap-2.5 rounded-xl px-5 py-3.5 text-[13px] leading-relaxed text-muted">
           <HistoryIcon className="mt-0.5 size-4 shrink-0 text-accent-2" />
           <p>
             历史数据积累中（已覆盖 {data.coverageDays} 天），增量暂以 Trending 官方数据为准；
@@ -532,7 +532,7 @@ export function DashboardView() {
         <>
           {/* 有旧数据时刷新失败：保留页面可用，只加一条不阻塞操作的提示 */}
           {status === 'error' ? (
-            <div className="glass-card flex flex-wrap items-center gap-2 rounded-xl border-danger/30 px-4 py-2.5 text-xs text-danger">
+            <div className="glass-card flex flex-wrap items-center gap-2.5 rounded-xl border-danger/30 px-5 py-3.5 text-[13px] text-danger">
               <AlertIcon className="size-4 shrink-0" />
               <span>
                 刷新失败：{errorMessage ?? '未知错误'}
@@ -593,9 +593,9 @@ export function DashboardView() {
                 onOpenDetail={openDetail}
               />
 
-              <section className="space-y-2">
-                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 px-1">
-                  <h2 className="text-sm font-semibold text-ink">
+              <section className="space-y-2.5">
+                <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1 px-1">
+                  <h2 className="text-lg font-semibold text-ink">
                     {dimension === 'language'
                       ? '语言聚合榜'
                       : dimension === 'topic'
@@ -604,7 +604,7 @@ export function DashboardView() {
                           ? '组织 / 作者聚合榜'
                           : data.windowLabel}
                   </h2>
-                  <span className="text-[11px] text-faint">
+                  <span className="text-[13px] text-faint">
                     {data.windowLabel} · 筛选后共 {formatInt(data.total)} 个仓库，展示前{' '}
                     {renderedRowCount}
                     {dimension === 'new-repos' && data.newRepos.length === 0

@@ -59,14 +59,14 @@ function ToastItem({
       role="status"
       onClick={() => setVisible(false)}
       className={cn(
-        'glass-card pointer-events-auto flex cursor-pointer items-start gap-2 rounded-xl px-3.5 py-2.5 text-xs transition-all duration-200',
+        'glass-card pointer-events-auto flex cursor-pointer items-start gap-2.5 rounded-xl px-4 py-3 text-[13px] leading-relaxed transition-all duration-200',
         visible ? 'animate-fade-in opacity-100' : 'translate-x-2 opacity-0',
       )}
     >
       {toast.tone === 'success' ? (
-        <CheckIcon className="mt-0.5 size-3.5 shrink-0 text-success" />
+        <CheckIcon className="mt-0.5 size-4 shrink-0 text-success" />
       ) : (
-        <AlertIcon className="mt-0.5 size-3.5 shrink-0 text-danger" />
+        <AlertIcon className="mt-0.5 size-4 shrink-0 text-danger" />
       )}
       <span className="text-ink">{toast.text}</span>
     </div>

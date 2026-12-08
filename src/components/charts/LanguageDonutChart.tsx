@@ -76,8 +76,8 @@ export function LanguageDonutChart({ stats, height = 360, className }: LanguageD
         left: '50%',
         top: '38%',
         textAlign: 'center',
-        textStyle: { fontSize: 22, fontWeight: 600 },
-        subtextStyle: { fontSize: 12 },
+        textStyle: { fontSize: 26, fontWeight: 600 },
+        subtextStyle: { fontSize: 13 },
       },
     };
   }, [slices, total, tokens]);

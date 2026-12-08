@@ -101,18 +101,18 @@ export function RepoDrawer({
         role="dialog"
         aria-modal="true"
         aria-label="仓库详情"
-        className="animate-slide-in-right glass-card relative flex h-full w-full max-w-md flex-col overflow-hidden rounded-l-2xl"
+        className="animate-slide-in-right glass-card relative flex h-full w-full max-w-lg flex-col overflow-hidden rounded-l-2xl"
       >
         <div className="flex items-center justify-between border-b border-line px-5 py-4">
-          <h2 className="text-sm font-semibold text-ink">仓库详情</h2>
+          <h2 className="text-base font-semibold text-ink">仓库详情</h2>
           <button
             ref={closeButtonRef}
             type="button"
             onClick={onClose}
             aria-label="关闭"
-            className="focus-ring inline-flex size-8 items-center justify-center rounded-lg text-muted hover:bg-surface hover:text-ink"
+            className="focus-ring inline-flex size-9 items-center justify-center rounded-lg text-muted hover:bg-surface hover:text-ink"
           >
-            <CloseIcon className="size-4" />
+            <CloseIcon className="size-[18px]" />
           </button>
         </div>
 
@@ -125,7 +125,7 @@ export function RepoDrawer({
               <button
                 type="button"
                 onClick={onRetry}
-                className="focus-ring rounded-lg bg-gradient-to-r from-accent to-accent-2 px-3 py-1.5 text-xs font-medium text-white"
+                className="focus-ring rounded-lg bg-gradient-to-r from-accent to-accent-2 px-3.5 py-2 text-[13px] font-medium text-white"
               >
                 重试
               </button>
@@ -144,10 +144,12 @@ export function RepoDrawer({
                   className="size-12 shrink-0 rounded-xl border border-line"
                 />
                 <div className="min-w-0">
-                  <p className="truncate font-mono text-base font-semibold text-ink">
+                  <p className="truncate font-mono text-lg font-semibold text-ink">
                     {repo.fullName}
                   </p>
-                  <p className="text-xs text-muted">{repo.description ?? '暂无描述'}</p>
+                  <p className="mt-0.5 text-[13px] leading-relaxed text-muted">
+                    {repo.description ?? '暂无描述'}
+                  </p>
                 </div>
               </div>
 
@@ -157,18 +159,18 @@ export function RepoDrawer({
                 <Metric icon={<IssueIcon className="size-3.5" />} label="Issue" value={formatInt(repo.issues)} />
               </div>
 
-              <div className="glass-card rounded-xl px-3.5 py-3">
-                <p className="text-[11px] text-muted">窗口增量</p>
+              <div className="glass-card rounded-xl px-4 py-3.5">
+                <p className="text-xs text-muted">窗口增量</p>
                 <p
                   className={cn(
-                    'mt-0.5 font-mono text-lg font-semibold',
+                    'mt-1 font-mono text-xl font-semibold',
                     (delta ?? 0) > 0 && 'text-success',
                     (delta ?? 0) < 0 && 'text-danger',
                   )}
                 >
                   {delta === null ? '— 数据不足' : formatDelta(delta)}
                   {deltaSource === 'trending' ? (
-                    <span className="ml-2 align-middle rounded-full bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                    <span className="ml-2 align-middle rounded-full bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent">
                       官方
                     </span>
                   ) : null}
@@ -177,12 +179,12 @@ export function RepoDrawer({
 
               {repo.topics.length > 0 ? (
                 <div>
-                  <p className="mb-1.5 text-[11px] text-muted">Topics</p>
+                  <p className="mb-2 text-xs text-muted">Topics</p>
                   <div className="flex flex-wrap gap-1.5">
                     {repo.topics.map((topic) => (
                       <span
                         key={topic}
-                        className="rounded-full border border-line px-2 py-0.5 text-[11px] text-muted"
+                        className="rounded-full border border-line px-2.5 py-1 text-xs text-muted"
                       >
                         {topic}
                       </span>
@@ -192,11 +194,11 @@ export function RepoDrawer({
               ) : null}
 
               <div>
-                <p className="mb-1.5 text-[11px] text-muted">历史趋势</p>
-                <TrendAreaChart points={history} height={220} />
+                <p className="mb-2 text-xs text-muted">历史趋势</p>
+                <TrendAreaChart points={history} height={240} />
               </div>
 
-              <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px] text-muted">
+              <dl className="grid grid-cols-2 gap-x-3 gap-y-2 text-[13px] text-muted">
                 <InfoRow label="语言" value={repo.language ?? '未标注'} />
                 <InfoRow label="License" value={repo.license ?? '无'} />
                 <InfoRow
@@ -213,10 +215,10 @@ export function RepoDrawer({
                 href={repo.url}
                 target="_blank"
                 rel="noreferrer noopener"
-                className="focus-ring inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-accent to-accent-2 px-4 py-2 text-xs font-medium text-white"
+                className="focus-ring inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-accent to-accent-2 px-4 py-2.5 text-sm font-medium text-white"
               >
                 在 GitHub 中打开
-                <ExternalLinkIcon className="size-3.5" />
+                <ExternalLinkIcon className="size-4" />
               </a>
             </div>
           ) : null}
@@ -229,10 +231,10 @@ export function RepoDrawer({
 /** 单项统计数字 */
 function Metric({ icon, label, value }: { icon: ReactNode; label: string; value: string }) {
   return (
-    <div className="glass-card rounded-lg py-2.5">
+    <div className="glass-card rounded-lg py-3">
       <div className="flex items-center justify-center gap-1 text-faint">{icon}</div>
-      <p className="mt-1 font-mono text-sm font-semibold text-ink">{value}</p>
-      <p className="text-[10px] text-muted">{label}</p>
+      <p className="mt-1 font-mono text-base font-semibold text-ink">{value}</p>
+      <p className="text-xs text-muted">{label}</p>
     </div>
   );
 }

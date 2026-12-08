@@ -17,7 +17,7 @@
       "database_name": "github-pulse",
       // 占位 UUID：本地开发（wrangler dev / next dev）只用本地模拟库，不会用到它；
       // 部署前执行 `wrangler d1 create github-pulse` 后把真实 id 填到这里。
-      "database_id": "00000000-0000-0000-0000-000000000000"
+      "database_id": "ea2765b9-9280-42f8-a6f3-2d5da753d418"
     }
   ],
   // 每天 02:17 UTC（北京时间 10:17）跑一次快照，给「增量覆盖率」与 rankDelta 攒历史

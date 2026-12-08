@@ -1,6 +1,7 @@
 import * as cheerio from 'cheerio';
 import { withCache } from '../cache';
 import type { CachedResult, RepoRecord, TimeWindow, TrendingEntry } from '../types';
+import { rawFetch } from './client';
 
 /** Trending 页面的缓存时长：10 分钟，兼顾新鲜度与匿名限流 */
 const TRENDING_TTL_MS = 10 * 60 * 1000;
@@ -81,13 +82,15 @@ export async function fetchTrending(window: TimeWindow): Promise<CachedResult<Tr
 
   const key = `trending:${window}:v1`;
   return withCache<TrendingEntry[]>(key, TRENDING_TTL_MS, async () => {
-    const res = await fetch(`${TRENDING_URL}?since=${window}`, {
+    // 必须走 rawFetch（而不是裸 fetch）：否则这次请求绕过统一的超时与并发
+    // 控制，一旦网络/代理握手卡住就会让整个仪表盘无限期等待（见 client.ts
+    // 顶部关于 EnvHttpProxyAgent 不响应 AbortSignal 的说明）。
+    const res = await rawFetch(`${TRENDING_URL}?since=${window}`, {
       headers: {
         // 使用常见浏览器 UA，避免被返回精简页面
         'User-Agent': 'Mozilla/5.0 (compatible; github-pulse-dashboard/0.1)',
         Accept: 'text/html,application/xhtml+xml',
       },
-      cache: 'no-store',
     });
 
     if (!res.ok) {

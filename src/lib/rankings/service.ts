@@ -218,6 +218,11 @@ function buildSearchQuery(
  * 读取候选仓库池。
  * Trending 提供窗口增量与榜内名次，Search 提供更完整的元数据（createdAt/topics），
  * 两者按 fullName 合并；同名仓库优先保留 Search 的元数据，同时保留 Trending 的增量与名次。
+ *
+ * 两条上游**并行**发起：它们互不依赖，串行等待会让首屏耗时等于两者之和。
+ * 实测本机经代理出网时单次 GitHub 往返可达 2~5s，串行就是 4~10s 的空转；
+ * 并行后首屏耗时约等于较慢的那一条。用 allSettled 而非 all，
+ * 保证一条失败时另一条仍能正常降级出结果，而不是被连带丢弃。
  */
 async function loadRepoPool(
   window: TimeWindow,
@@ -234,10 +239,30 @@ async function loadRepoPool(
   // 避免两条上游都失败时仍然伪装出一个 fetchedAt（P1-5）。
   let fetchedAt: string | null = null;
 
-  // all 窗口没有 Trending 数据，直接跳过请求以节省一次网络往返
-  if (window !== 'all') {
-    try {
-      const result = await fetchTrending(window);
+  // all 窗口没有 Trending 数据，直接跳过请求以节省一次网络往返；
+  // 此时用 resolved null 占位，保持下面的并行结构不需要分叉。
+  const trendingPromise =
+    window === 'all'
+      ? Promise.resolve(null)
+      : fetchTrending(window).then(
+          (result) => ({ ok: true as const, result }),
+          (error: unknown) => ({ ok: false as const, error }),
+        );
+  const searchPromise = searchRepos({
+    q: buildSearchQuery(window, filters),
+    sort: 'stars',
+    order: 'desc',
+    perPage: 50,
+  }).then(
+    (result) => ({ ok: true as const, result }),
+    (error: unknown) => ({ ok: false as const, error }),
+  );
+
+  const [trendingOutcome, searchOutcome] = await Promise.all([trendingPromise, searchPromise]);
+
+  if (trendingOutcome) {
+    if (trendingOutcome.ok) {
+      const result = trendingOutcome.result;
       trendingEntries = result.value;
       trendingOk = true;
       trendingStale = result.stale;
@@ -245,26 +270,21 @@ async function loadRepoPool(
       for (const entry of result.value) {
         trending.set(entry.repo.fullName, { delta: entry.delta, rank: entry.rank });
       }
-    } catch (error) {
+    } else {
       // 上游不可用属于可预期降级，不能让整个仪表盘 500
-      console.warn(`[service] Trending 获取失败（window=${window}）：`, error);
+      console.warn(`[service] Trending 获取失败（window=${window}）：`, trendingOutcome.error);
     }
   }
 
-  try {
-    const result = await searchRepos({
-      q: buildSearchQuery(window, filters),
-      sort: 'stars',
-      order: 'desc',
-      perPage: 50,
-    });
+  if (searchOutcome.ok) {
+    const result = searchOutcome.result;
     searchItems = result.value;
     searchOk = true;
     searchStale = result.stale;
     // 取较新的抓取时间，作为整体 updatedAt；两者都为 null 时保持 null
     if (fetchedAt === null || result.fetchedAt > fetchedAt) fetchedAt = result.fetchedAt;
-  } catch (error) {
-    console.warn(`[service] Search 获取失败（window=${window}）：`, error);
+  } else {
+    console.warn(`[service] Search 获取失败（window=${window}）：`, searchOutcome.error);
   }
 
   const repoMap = new Map<string, RepoRecord>();

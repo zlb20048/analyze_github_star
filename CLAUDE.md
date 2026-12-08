@@ -4,18 +4,22 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概览
 
-GitHub Pulse 是一个本地优先的 GitHub 仓库热度仪表盘：抓取 GitHub Trending 页面与 Search API，按今日/本周/本月/全部展示 star 增量、语言与 topic 分布、Star 区间、仓库年龄，并把每次采集写入本地 SQLite 快照，用于逐步积累精确的增量历史。单用户、无鉴权、无外部数据库。
+GitHub Pulse 是一个 GitHub 仓库热度仪表盘：抓取 GitHub Trending 页面与 Search API，按今日/本周/本月/全部展示 star 增量、语言与 topic 分布、Star 区间、仓库年龄，并把每次采集写入快照，用于逐步积累精确的增量历史。单用户、无鉴权。
+
+部署形态是 **Cloudflare Workers + D1**（`@opennextjs/cloudflare`），代码只走 D1 一条路径：本地 `npm run dev` 通过 miniflare 提供本地 D1（数据文件在 `.wrangler/`），线上是真实 D1；`better-sqlite3` 仅作为单测驱动的实现保留在 devDependencies 里。
 
 ## 常用命令
 
 ```bash
-npm run dev          # 开发服务器（默认 3000，可用 -- -p 3939 换端口）
-npm run build        # Turbopack 生产构建
-npm run start        # 运行生产构建
-npm test             # vitest 全量（6 个文件 / 99 用例）
+npm run dev          # 开发服务器（默认 3000，可用 -- -p 3939 换端口），自带本地 D1
+npm run preview      # opennextjs-cloudflare build + wrangler dev（真实 Worker 运行时 + 本地 D1）
+npm run deploy       # 构建并部署到 Cloudflare（需先 wrangler login 并填好 database_id）
+npm run build        # 仅 Next 生产构建（Node 侧检查用，不产出 Worker 包）
+npm test             # vitest 全量（6 个文件 / 102 用例）
 npx tsc --noEmit -p .  # 类型检查（提交前必跑）
-npm run snapshot     # 采集并写入快照，默认 daily/weekly/monthly
+npm run snapshot     # 通过 HTTP 触发 /api/snapshot，默认 daily/weekly/monthly
 npm run snapshot -- --window=weekly   # 只跑单个窗口
+npm run snapshot -- --url=https://<worker>.workers.dev   # 打远程部署
 ```
 
 单个测试文件 / 单个用例：
@@ -36,7 +40,7 @@ openspec archive github-pulse-dashboard   # 归档前必须通过 tsc / test / b
 
 ```
 GitHub Trending HTML ──cheerio──► src/lib/github/trending.ts ─┐
-                                                              ├─► withCache（内存+SQLite http_cache）
+                                                              ├─► withCache（内存 + D1 http_cache）
 GitHub Search API ──────────────► src/lib/github/search.ts ───┘
                                                               │
                           src/lib/rankings/service.ts ◄───────┘
@@ -72,7 +76,7 @@ GitHub Search API ──────────────► src/lib/github/s
 - `GITHUB_TOKEN`（`.env`，可选）把配额提到 5000/h，并让 Search 结果更稳定。
 - Trending 是 HTML 抓取，页面改版会解析失败：`parseTrendingHtml` 返回空时 `fetchTrending` 抛错以触发 stale 降级。fixture 在 `src/lib/github/__fixtures__/trending-weekly.html`（2026-12-08 真实结构），改解析器后应重新抓取比对。
 
-### 数据库（`src/lib/db/index.ts`，文件 `data/pulse.db`，已 gitignore）
+### 数据库（`src/lib/db/`，Cloudflare D1，绑定名 `DB`）
 
 | 表 | 主键 | 作用 |
 | --- | --- | --- |
@@ -81,7 +85,11 @@ GitHub Search API ──────────────► src/lib/github/s
 | `ranks` | `(date, window, full_name)` | 每日各窗口的榜单序位，用于 rankDelta |
 | `http_cache` | `key` | 上游响应缓存（含过期时间与 stale 回退） |
 
-同一天重复写入是幂等的（upsert / 唯一键）。`upsertRepos(repos, { partial })`：仅在 Trending 命中、未被 Search 合并的仓库用 `partial:true` 写入——`created_at/pushed_at/license` 用 `COALESCE(excluded.x, repos.x)` 不覆盖已有真实值，`topics/issues` 仅在新值非空/非零时覆盖，避免 Trending 的占位值（`createdAt:null` 等）冲掉之前由 Search 详情页回填的真实元数据；stars/forks/language/description 任何模式下都直接覆盖为最新值。`POST /api/snapshot` 的进程内防重入是按 window 隔离的 `Map<TimeWindow, Promise>`，不同窗口互不阻塞/复用。WAL 模式，原生模块 `better-sqlite3` 依赖 `next.config.ts` 里的 `serverExternalPackages`，不要移除。
+驱动层是两段式：`src/lib/db/driver.ts` 定义 `DbDriver` 接口（`all/first/run/batch`，**全部异步**）+ 建表 SQL 与 `SCHEMA_STATEMENTS`；`src/lib/db/d1.ts` 是生产唯一实现（每次操作现取 `getCloudflareContext().env.DB`，不缓存绑定，因为 env 是每请求的）；`src/lib/db/sqlite-driver.ts` 只给单测注入（`setDbDriver(createSqliteDriver(':memory:'))`），生产代码不得 import 它。`src/lib/db/index.ts` 里的 SQL 文本保持方言无关（位置参数 `?`），由驱动层适配。
+
+表结构在**每个隔离环境首次访问时自举**（`ensureSchema()`，模块级 Promise 缓存，失败自动重试），全部 `CREATE TABLE IF NOT EXISTS`——D1 没有可预置的空库文件。事务改用 D1 的 `batch()`（语句块内原子），`runBatched()` 按 50 条分块（D1 单条语句参数上限 100，取 90 余量）。
+
+同一天重复写入是幂等的（upsert / 唯一键）。`upsertRepos(repos, { partial })`：仅在 Trending 命中、未被 Search 合并的仓库用 `partial:true` 写入——`created_at/pushed_at/license` 用 `COALESCE(excluded.x, repos.x)` 不覆盖已有真实值，`topics/issues` 仅在新值非空/非零时覆盖，避免 Trending 的占位值（`createdAt:null` 等）冲掉之前由 Search 详情页回填的真实元数据；stars/forks/language/description 任何模式下都直接覆盖为最新值。`POST /api/snapshot` 的进程内防重入是按 window 隔离的 `Map<TimeWindow, Promise>`，不同窗口互不阻塞/复用。批量读用 `getSnapshotHistories(fullNames, days)` 与 `getRanksAt(window, date)` 一次取回整组数据——Workers 里每次查询都是到 D1 的真实往返，`getSnapshotHistory`/`getRankAt` 的单仓库版本只留给详情页用。
 
 ## API 契约
 
@@ -99,6 +107,23 @@ GitHub Search API ──────────────► src/lib/github/s
 - `Chart.tsx` 统一封装 ECharts 按需引入、明暗主题 token、`ResizeObserver` 与 `dispose()`；新增图表类型时在这里补充按需 import，不要整体引入 `echarts`。
 - 详情抽屉 `RepoDrawer.tsx` 自行请求 `/api/repos/...` 绘制 `TrendAreaChart`；打开/关闭不得丢失筛选与滚动位置。
 
+## Cloudflare 部署
+
+| 文件 | 作用 |
+| --- | --- |
+| `wrangler.jsonc` | Worker 名 `github-pulse`、`main: worker.ts`、D1 绑定 `DB`、Assets 绑定 `ASSETS`、Cron `17 2 * * *` |
+| `worker.ts` | 自定义入口：`fetch` 透传 `.open-next/worker.js`，新增 `scheduled`（Cron） |
+| `open-next.config.ts` | `defineCloudflareConfig({})`，未启用 ISR/增量缓存 |
+| `next.config.ts` | 顶层调用 `initOpenNextCloudflareForDev()`，让 `next dev` 也能拿到本地 D1 绑定 |
+
+要点：
+
+- **`scheduled` 必须走 `openNextWorker.fetch(...)`，不能用全局 `fetch`**：D1 绑定与 `getCloudflareContext()` 依赖 OpenNext 建立的 AsyncLocalStorage 上下文；`global_fetch_strictly_public` 也禁止 Worker 回环请求自己的公网域名。Cron 串行跑 daily/weekly/monthly，单窗口失败只记日志。
+- 生产密钥用 `wrangler secret put GITHUB_TOKEN`（模板 `init.js` 会把字符串绑定写进 `process.env`，所以 `client.ts` 里读 `process.env.GITHUB_TOKEN` 可正常工作）。**Cloudflare 共享出口 IP 极易打满匿名 60 次/小时配额，线上必须配 token。**
+- 进程内缓存（`memory` Map）与快照防重入 `snapshotInFlight` 是 per-isolate 的，跨实例靠 D1 的 `http_cache` 表兜底；这不是 bug，不要试图用全局变量修。
+- 首次部署顺序：`wrangler login` → `wrangler d1 create github-pulse` → 把返回的 `database_id` 填进 `wrangler.jsonc` → `npm run deploy`。表结构不用手动初始化（首次请求自举）。
+- 本地验证 Cron：`npx wrangler dev --test-scheduled`，然后 `curl "http://127.0.0.1:8787/cdn-cgi/handler/scheduled?cron=17+2+*+*+*"`。
+
 ## 项目约定
 
 - **所有代码注释与 JSDoc 使用简体中文**，注释解释「为什么」而非复述代码；导出的组件/函数必须有文档注释。用户可见文案中文，标识符英文。
@@ -109,6 +134,8 @@ GitHub Search API ──────────────► src/lib/github/s
 ## 开发环境陷阱（踩过，务必记住）
 
 - **必须用 `http://localhost:3000` 访问，不要用 `127.0.0.1` / 局域网 IP / 端口转发域名。** Next 16 的 dev server 默认只放行 `Origin` 为 `localhost`、`*.localhost` 的请求（实现见 `node_modules/next/dist/server/lib/router-utils/block-cross-site-dev.js`），其他来源访问 `/_next/*` 会被打断，HMR 的 WebSocket 直接被拒（raw socket 被 `end('Unauthorized')`，抓包表现为非法 HTTP 响应）。后果极具迷惑性：页面 HTML 与静态 chunk 都返回 200，但 Turbopack 客户端永远不完成引导、React 不水合，于是**永远停在服务端渲染出来的骨架屏**——没有任何 `/api` 请求发出，控制台也没有 `[HMR] connected`。判断方法：正常加载时控制台一定有 `[HMR] connected`。`next.config.ts` 里的 `allowedDevOrigins` 已预置 `127.0.0.1` 等常用入口，改用其它主机名/域名时需自行添加并**重启** dev server（配置热更新不生效）。
-- **不要在 `next dev` 运行期间执行 `npm run build`**：两者共用 `.next`，生产构建会重写 dev server 的 chunk 与 manifest，可能让运行中的 dev server 变成「chunk 200 但不水合」的坏状态。要验证生产构建，先停 dev server，构建完再重启。
+- **不要在 `next dev` 运行期间执行 `npm run build` / `npm run preview`**：它们与 dev server 共用 `.next`，生产构建会重写 dev 的 chunk 与 manifest，可能让运行中的 dev server 变成「chunk 200 但不水合」的坏状态。要在不动用户 dev server 的前提下验证 Cloudflare 构建，把项目 rsync 到同一文件系统的临时目录、`cp -al node_modules`（硬链接，`/tmp` 常是另一设备会失败）后再构建。
+- **D1 的 `exec()` 按行切分执行**：跨行的建表语句会被当成「第一个换行处截断的语句」并报 `D1_EXEC_ERROR ... incomplete input`。本项目因此删掉了驱动里的 `exec`，建表一律拆成 `SCHEMA_STATEMENTS` 走 `batch()`。往 schema 里加表/索引时必须同样保持「一条语句一个元素」。
+- 本地 D1 数据在 `.wrangler/state/`（已 gitignore）；删掉该目录即清空本地库，下次访问会自动重建表。
 - 本机出网经系统代理（`HTTP_PROXY` / `NODE_USE_ENV_PROXY=1`），Node 22 undici 的 `EnvHttpProxyAgent` 对 `AbortSignal` 的支持不完整，因此 `src/lib/github/client.ts` 用 `Promise.race` 做了独立硬超时兜底，抓取一律走 `ghFetch` / `rawFetch`，**禁止直接裸 `fetch()` 访问外网**。
 

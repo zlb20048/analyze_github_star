@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getRepoDetail, InvalidQueryError } from '@/lib/rankings/service';
 
-/** 使用 Node 运行时：service 依赖 better-sqlite3 原生模块 */
+/** 使用 Node 运行时：service 走 nodejs_compat（D1 绑定、node:async_hooks 等） */
 export const runtime = 'nodejs';
 /** 详情依赖实时/本地数据，禁用静态缓存 */
 export const dynamic = 'force-dynamic';

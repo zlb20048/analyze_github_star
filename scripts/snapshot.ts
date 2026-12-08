@@ -1,50 +1,127 @@
 /**
  * 快照命令行脚本：`npm run snapshot`。
- * 与 POST /api/snapshot 复用同一套 service 逻辑，保证命令行与接口口径一致。
+ *
+ * 为什么改成 HTTP 调用：数据层已迁移到 Cloudflare D1，D1 绑定只能通过
+ * Cloudflare 运行时上下文获取（`getCloudflareContext()`）。本地直接 import
+ * `fetchAndPersistSnapshot` 会因为没有绑定而报错，所以脚本改为请求已经运行在
+ * 该运行时里的 `/api/snapshot`（`npm run dev` 或 Cloudflare 上的部署），
+ * 口径由后端 service 保证唯一。
+ *
+ * 注意：Cloudflare 上的生产环境不需要这个脚本——`wrangler.jsonc` 里的 Cron
+ * 触发器会每天调用一次 `scheduled`，由 worker.ts 内部走同一接口。
  *
  * 用法：
- *   npm run snapshot                       # 依次抓取 daily/weekly/monthly
- *   npm run snapshot -- --window=weekly    # 只抓取指定窗口
+ *   npm run snapshot                                  # 依次抓取 daily/weekly/monthly
+ *   npm run snapshot -- --window=weekly               # 只抓取指定窗口
  *   npm run snapshot -- --window=daily,weekly
+ *   npm run snapshot -- --url=https://pulse.example.com
+ *   PULSE_URL=http://localhost:4000 npm run snapshot  # 也可以走环境变量
  */
 
-import { fetchAndPersistSnapshot } from '../src/lib/rankings/service';
 import type { TimeWindow } from '../src/lib/types';
 import { isTimeWindow } from '../src/lib/utils';
 
 /** 默认抓取三个带 Trending 榜单的窗口；all 窗口没有 Trending 数据，按需手动指定 */
 const DEFAULT_WINDOWS: TimeWindow[] = ['daily', 'weekly', 'monthly'];
 
+/** 默认目标地址：本地 `npm run dev` 的默认端口 */
+const DEFAULT_BASE_URL = 'http://localhost:3000';
+
+/** 单个窗口的请求超时：抓取两路上游 + 写库，给足 90 秒 */
+const REQUEST_TIMEOUT_MS = 90_000;
+
+/** 取 `--flag=value` 形式的参数值 */
+function readFlag(argv: string[], flag: string): string | undefined {
+  const prefix = `${flag}=`;
+  const hit = argv.find((item) => item.startsWith(prefix));
+  return hit ? hit.slice(prefix.length).trim() : undefined;
+}
+
 /** 解析 `--window=` 参数，非法值直接报错，避免「静默抓了空数据」 */
 function parseWindows(argv: string[]): TimeWindow[] {
-  const arg = argv.find((item) => item.startsWith('--window='));
-  if (!arg) return DEFAULT_WINDOWS;
+  const raw = readFlag(argv, '--window');
+  if (!raw) return DEFAULT_WINDOWS;
 
-  const raw = arg
-    .slice('--window='.length)
+  const windows = raw
     .split(',')
     .map((item) => item.trim())
     .filter(Boolean);
 
-  const invalid = raw.filter((item) => !isTimeWindow(item));
+  const invalid = windows.filter((item) => !isTimeWindow(item));
   if (invalid.length > 0) {
     throw new Error(`非法窗口：${invalid.join(', ')}；合法值：daily, weekly, monthly, all`);
   }
-  return raw as TimeWindow[];
+  return windows as TimeWindow[];
+}
+
+/** 解析目标站点地址，去掉尾部斜杠避免拼出 `//api/snapshot` */
+function parseBaseUrl(argv: string[]): string {
+  const raw = readFlag(argv, '--url') ?? process.env.PULSE_URL ?? DEFAULT_BASE_URL;
+  return raw.replace(/\/+$/, '');
+}
+
+/** `/api/snapshot` 成功响应的最小形状（其余字段仅用于日志） */
+interface SnapshotResponse {
+  ok?: boolean;
+  window?: TimeWindow;
+  date?: string;
+  repos?: number;
+  snapshots?: number;
+  sources?: { trending?: boolean; search?: boolean };
+  error?: string;
+  detail?: string;
+}
+
+/**
+ * 请求一个窗口的快照。
+ *
+ * 失败时抛出带上下文的错误：路由可能返回 403（跨站保护）、400（参数非法）、
+ * 500（内部异常）或 503（两条上游全挂，响应体里带 sources），
+ * 这些都原样透出来，方便排查是配额、网络还是代码问题。
+ */
+async function shootSnapshot(baseUrl: string, window: TimeWindow): Promise<SnapshotResponse> {
+  const response = await fetch(`${baseUrl}/api/snapshot?window=${window}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+
+  const text = await response.text();
+  let body: SnapshotResponse = {};
+  try {
+    body = text ? (JSON.parse(text) as SnapshotResponse) : {};
+  } catch {
+    // 非 JSON 响应（例如反向代理的 HTML 错误页）保留原文，便于定位
+    throw new Error(`窗口 ${window} 返回非 JSON 响应（HTTP ${response.status}）：${text.slice(0, 300)}`);
+  }
+
+  if (!response.ok || body.ok !== true) {
+    const detail = body.detail ? `：${body.detail}` : '';
+    const sources = body.sources
+      ? `（trending=${String(body.sources.trending)}, search=${String(body.sources.search)}）`
+      : '';
+    throw new Error(`HTTP ${response.status} ${body.error ?? '快照失败'}${detail}${sources}`);
+  }
+
+  return body;
 }
 
 async function main(): Promise<void> {
-  const windows = parseWindows(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const windows = parseWindows(argv);
+  const baseUrl = parseBaseUrl(argv);
+  console.log(`[snapshot] 目标地址 ${baseUrl}`);
+
   for (const window of windows) {
     try {
-      const result = await fetchAndPersistSnapshot(window);
+      const result = await shootSnapshot(baseUrl, window);
       console.log(
         `[snapshot] window=${result.window} date=${result.date} repos=${result.repos} ` +
-          `snapshots=${result.snapshots} trending=${result.sources.trending} search=${result.sources.search}`,
+          `snapshots=${result.snapshots} trending=${result.sources?.trending} search=${result.sources?.search}`,
       );
     } catch (error) {
-      // 单个 window 两条上游全失败时不中断其余 window（它们相互独立），
-      // 但要让整体退出码反映失败，避免 cron 把「全失败却退出码 0」误判为成功（P1-4）。
+      // 单个 window 失败不中断其余 window（它们相互独立），
+      // 但要让整体退出码反映失败，避免 cron 把「全失败却退出码 0」误判为成功。
       const reason = error instanceof Error ? error.message : String(error);
       console.error(`[snapshot] window=${window} 快照失败：${reason}`);
       process.exitCode = 1;

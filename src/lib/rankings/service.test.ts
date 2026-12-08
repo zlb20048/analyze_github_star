@@ -25,8 +25,10 @@ const dbMocks = vi.hoisted(() => ({
   recordSnapshots: vi.fn(),
   getSnapshotAt: vi.fn(),
   getSnapshotHistory: vi.fn(),
+  getSnapshotHistories: vi.fn(),
   getEarliestSnapshotDate: vi.fn(),
   getRankAt: vi.fn(),
+  getRanksAt: vi.fn(),
   getRepo: vi.fn(),
   readHttpCache: vi.fn(),
   writeHttpCache: vi.fn(),
@@ -86,8 +88,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   // 默认行为：无快照、无历史名次，避免每个用例重复设置
   dbMocks.getSnapshotHistory.mockReturnValue([]);
+  dbMocks.getSnapshotHistories.mockResolvedValue(new Map());
   dbMocks.getEarliestSnapshotDate.mockReturnValue(null);
   dbMocks.getRankAt.mockReturnValue(null);
+  dbMocks.getRanksAt.mockResolvedValue(new Map());
   dbMocks.getRepo.mockReturnValue(null);
   // 详情补全默认视为「上游查不到」：单个用例需要时自行改为成功返回
   upstreamMocks.fetchRepoDetail.mockRejectedValue(new RepoNotFoundError('test/repo'));
@@ -159,12 +163,19 @@ describe('getDashboardData 增量与降级', () => {
     const alpha = makeRepo({ fullName: 'a/alpha', stars: 500 });
     upstreamMocks.fetchTrending.mockResolvedValue(cached([makeTrending(alpha, 30, 2)]));
     upstreamMocks.searchRepos.mockResolvedValue(cached([]));
-    dbMocks.getSnapshotHistory.mockReturnValue([
-      { date: daysAgo(6), stars: 400, forks: 0, issues: 0 },
-      { date: daysAgo(0), stars: 500, forks: 0, issues: 0 },
-    ]);
+    dbMocks.getSnapshotHistories.mockResolvedValue(
+      new Map([
+        [
+          'a/alpha',
+          [
+            { date: daysAgo(6), stars: 400, forks: 0, issues: 0 },
+            { date: daysAgo(0), stars: 500, forks: 0, issues: 0 },
+          ],
+        ],
+      ]),
+    );
     // 上一周期第 3 名 → 本次第 1 名，rankDelta = +2
-    dbMocks.getRankAt.mockReturnValue(3);
+    dbMocks.getRanksAt.mockResolvedValue(new Map([['a/alpha', 3]]));
 
     const data = await getDashboardData({ window: 'weekly' });
 
@@ -176,12 +187,19 @@ describe('getDashboardData 增量与降级', () => {
     const alpha = makeRepo({ fullName: 'a/alpha', stars: 500, language: 'Go' });
     upstreamMocks.fetchTrending.mockResolvedValue(cached([makeTrending(alpha, 30, 2)]));
     upstreamMocks.searchRepos.mockResolvedValue(cached([]));
-    dbMocks.getSnapshotHistory.mockReturnValue([
-      { date: daysAgo(6), stars: 400, forks: 0, issues: 0 },
-      { date: daysAgo(0), stars: 500, forks: 0, issues: 0 },
-    ]);
+    dbMocks.getSnapshotHistories.mockResolvedValue(
+      new Map([
+        [
+          'a/alpha',
+          [
+            { date: daysAgo(6), stars: 400, forks: 0, issues: 0 },
+            { date: daysAgo(0), stars: 500, forks: 0, issues: 0 },
+          ],
+        ],
+      ]),
+    );
     // 即使历史名次存在，筛选后也不应该用它来计算 rankDelta
-    dbMocks.getRankAt.mockReturnValue(3);
+    dbMocks.getRanksAt.mockResolvedValue(new Map([['a/alpha', 3]]));
 
     const data = await getDashboardData({ window: 'weekly', language: 'Go' });
 
@@ -323,8 +341,8 @@ describe('仓库详情与历史', () => {
     await expect(getRepoDetail('a/alpha', 'yearly')).rejects.toBeInstanceOf(InvalidQueryError);
   });
 
-  it('getRepoHistory 直接透传数据库结果，无快照返回空数组', () => {
-    expect(getRepoHistory('a/alpha', 14)).toEqual([]);
+  it('getRepoHistory 直接透传数据库结果，无快照返回空数组', async () => {
+    await expect(getRepoHistory('a/alpha', 14)).resolves.toEqual([]);
     expect(dbMocks.getSnapshotHistory).toHaveBeenCalledWith('a/alpha', 14);
   });
 });

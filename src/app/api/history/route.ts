@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getRepoHistory } from '@/lib/rankings/service';
 
-/** 使用 Node 运行时：service 依赖 better-sqlite3 原生模块 */
+/** 使用 Node 运行时：service 走 nodejs_compat（D1 绑定、node:async_hooks 等） */
 export const runtime = 'nodejs';
 /** 历史序列随快照写入变化，禁用静态缓存 */
 export const dynamic = 'force-dynamic';
@@ -47,7 +47,7 @@ export async function GET(request: Request): Promise<NextResponse> {
   const { fullName, days } = parsed.data;
 
   try {
-    const points = getRepoHistory(fullName, days);
+    const points = await getRepoHistory(fullName, days);
     return NextResponse.json({ fullName, days, points });
   } catch (error) {
     console.error('[api/history] 读取快照历史失败：', error);

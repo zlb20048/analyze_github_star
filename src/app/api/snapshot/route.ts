@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { SnapshotUnavailableError, fetchAndPersistSnapshot, isSameOriginRequest } from '@/lib/rankings/service';
 
-/** 使用 Node 运行时：service 依赖 better-sqlite3 原生模块 */
+/** 使用 Node 运行时：service 走 nodejs_compat（D1 绑定、node:async_hooks 等） */
 export const runtime = 'nodejs';
 /** 手动触发写入，禁止任何静态化处理 */
 export const dynamic = 'force-dynamic';

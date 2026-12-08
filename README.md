@@ -1,8 +1,8 @@
 # GitHub Pulse · GitHub 热度仪表盘
 
-一个本地优先的 GitHub 仓库热度仪表盘：聚合 GitHub Trending 与 Search API，按「今日 / 本周 / 本月 / 全部」查看 star 增量、语言分布、Star 区间、仓库年龄与历史趋势，并把每次采集写成 SQLite 快照，逐步积累出精确的增量历史。
+一个 GitHub 仓库热度仪表盘：聚合 GitHub Trending 与 Search API，按「今日 / 本周 / 本月 / 全部」查看 star 增量、语言分布、Star 区间、仓库年龄与历史趋势，并把每次采集写成快照，逐步积累出精确的增量历史。
 
-- **零外部服务**：数据落在本地 `data/pulse.db`（SQLite），无需数据库运维。
+- **一条命令上线**：部署形态是 Cloudflare Workers + D1（`@opennextjs/cloudflare`），本地开发用 miniflare 提供的本地 D1，无需自建数据库。
 - **增量口径可解释**：快照差值 > Trending 官方增量 > 数据不足，界面会明确标注「官方」徽标或「—」。
 - **完整交互**：URL 可复现筛选、仓库详情抽屉、明暗主题、骨架屏 / 错误重试 / 空态 / 过期提示。
 
@@ -13,13 +13,14 @@
 | 框架 | Next.js 16（App Router、Turbopack）+ React 19 + TypeScript（strict） |
 | 样式 | Tailwind CSS 4（`@theme` 语义 token）+ 自定义玻璃卡片 / 渐变视觉 |
 | 图表 | ECharts 6（按需引入，随主题切换配色） |
-| 数据 | better-sqlite3（WAL 模式）+ zod 参数校验 |
+| 数据 | Cloudflare D1（SQLite 方言）+ zod 参数校验 |
+| 部署 | Cloudflare Workers（OpenNext）+ D1 + Cron Triggers |
 | 采集 | GitHub Trending HTML（cheerio 解析）+ GitHub REST Search API |
 | 字体 / 主题 | next/font（Geist / Geist Mono）+ next-themes |
 
 ## 快速开始
 
-要求 **Node.js 20.9+（推荐 22 LTS）**。`better-sqlite3` 含原生模块，升级 Node 主版本后需要重新 `npm install`。
+要求 **Node.js 20.9+（推荐 22 LTS）**。本地开发不需要 Docker、不需要自建数据库：`@opennextjs/cloudflare` 会在 `next dev` 启动时用 miniflare 拉起一个本地 D1（数据文件在 `.wrangler/`，已 gitignore）。
 
 ```bash
 # 1. 安装依赖
@@ -32,15 +33,14 @@ cp .env.example .env
 # 3. 启动开发服务器（默认 http://localhost:3000）
 npm run dev
 
-# 4. 生产构建与启动
-npm run build
-npm run start
+# 4. 本地跑真实 Worker 运行时（构建 OpenNext 产物 + wrangler dev，含本地 D1）
+npm run preview
 
 # 5. 单元测试（增量计算、聚合、图表数据转换）
 npm test
 ```
 
-首次打开页面时数据库为空，页面会自动静默写入一次当日快照；也可以在右上角点「快照」手动触发。历史趋势需要至少 2 天的快照才会出现曲线。
+首次打开页面时数据库为空（空库会在第一次访问时自动建表），页面会自动静默写入一次当日快照；也可以在右上角点「快照」手动触发。历史趋势需要至少 2 天的快照才会出现曲线。
 
 ### 环境变量
 
@@ -48,7 +48,9 @@ npm test
 | --- | --- | --- |
 | `GITHUB_TOKEN` | 否 | GitHub Personal Access Token（无需任何 scope，公开数据只读即可）。不配置时 GitHub API 配额为 60 次/小时、Search API 10 次/分钟；配置后提升到 5000 次/小时、Search 30 次/分钟。 |
 
-`.env` / `.env.local` 会被 Next.js 自动加载；**命令行脚本不会自动读取**，用 cron 跑快照时需要显式注入（见下文）。数据库路径固定为 `data/pulse.db`，无需配置。
+`.env` / `.env.local` 会被 Next.js 自动加载；浏览器请求链路上的代码在服务端执行，因此配置的是服务端变量。部署到 Cloudflare 时改用 `wrangler secret put GITHUB_TOKEN`（OpenNext 会把字符串绑定写进 `process.env`）。
+
+**线上务必配置 Token**：Cloudflare 的出口 IP 是共享的，匿名配额（60 次/小时）很容易被别人用完，表现为频繁降级。
 
 ## 数据口径
 
@@ -60,7 +62,7 @@ npm test
 
 `all` 窗口表示累计 Star，不做增量计算（`delta` 恒为 `null`），榜单按当前 star 降序。`coverageDays` 表示快照已覆盖的天数，不足窗口长度时页面顶部会提示「历史数据积累中」。
 
-### 快照表结构（SQLite）
+### 快照表结构（D1 / SQLite 方言）
 
 ```sql
 repos (full_name PK, owner, name, description, language, stars, forks, issues,
@@ -74,6 +76,8 @@ http_cache (key PK, payload, fetched_at, expires_at)
 ```
 
 同一天重复写入只会覆盖当天记录（幂等），`ranks` 用于计算 `rankDelta`（名次涨跌）。
+
+表结构由 `src/lib/db/driver.ts` 的 `SCHEMA_STATEMENTS` 在**首次访问时自动创建**（`CREATE TABLE IF NOT EXISTS`），不需要手动执行迁移；本地删除 `.wrangler/` 目录即清空本地库。
 
 ## API 一览
 
@@ -95,23 +99,35 @@ curl 'http://localhost:3000/api/history?fullName=vercel/next.js&days=30'
 curl -X POST 'http://localhost:3000/api/snapshot' -H 'Content-Type: application/json' -d '{"window":"weekly"}'
 ```
 
-## 定时快照（cron）
+## 定时快照
 
-`npm run snapshot` 复用与 `POST /api/snapshot` 相同的 service 逻辑：
+**线上**：`wrangler.jsonc` 里的 `triggers.crons` 每天 02:17 UTC 触发一次，`worker.ts` 的 `scheduled` 会串行请求内部 `/api/snapshot`（daily → weekly → monthly），无需额外服务。本地可用 `npx wrangler dev --test-scheduled` 后访问 `http://127.0.0.1:8787/cdn-cgi/handler/scheduled?cron=17+2+*+*+*` 触发。
+
+**手动 / 本地**：`npm run snapshot` 是一个 HTTP 客户端，打的是运行中的服务（`npm run dev` 或线上部署），口径与接口完全一致：
 
 ```bash
 npm run snapshot                        # 依次抓取 daily / weekly / monthly
 npm run snapshot -- --window=weekly     # 只抓 weekly
 npm run snapshot -- --window=daily,weekly
+npm run snapshot -- --url=https://<worker>.workers.dev
+PULSE_URL=http://localhost:4000 npm run snapshot   # 也可以用环境变量
 ```
 
-建议每天至少跑一次（快照日期为 UTC 日期）。crontab 示例（每 6 小时一次）：
+单个窗口失败不中断其余窗口，但有失败时退出码为 1，便于监控。
 
-```cron
-0 */6 * * * cd /work/project/python_project/github_project && set -a && . ./.env && set +a && npm run snapshot >> /tmp/github-pulse-snapshot.log 2>&1
+## 部署到 Cloudflare
+
+```bash
+npx wrangler login                       # 只需一次
+npx wrangler d1 create github-pulse      # 记下返回的 database_id
+# 把 database_id 填进 wrangler.jsonc 的 d1_databases[0].database_id
+npx wrangler secret put GITHUB_TOKEN     # 强烈建议：共享出口 IP 下匿名配额极易打满
+npm run deploy                           # opennextjs-cloudflare build + deploy
 ```
 
-没有 `.env` 时把 `set -a && . ./.env && set +a` 换成 `GITHUB_TOKEN=ghp_xxx` 直接写在命令前。脚本成功退出码 0、失败 1，便于监控。
+- 表结构会在首次请求时自动创建，无需跑迁移脚本。
+- 生产变量走 `wrangler secret` / `wrangler.jsonc` 的 `vars`，本地 `.env` 不会上传。
+- 进程内缓存与快照防重入是 per-isolate 的，跨实例靠 D1 的 `http_cache` 表，属于预期行为。
 
 ## 目录结构
 
@@ -128,13 +144,16 @@ src/
     ui/                   # 内联 SVG 图标、主题切换
   lib/
     github/               # Trending 解析、Search 客户端、请求头与限流
-    cache/                # 内存 + SQLite HTTP 缓存
-    db/                   # better-sqlite3 连接与建表
+    cache/                # 内存 + D1 HTTP 缓存
+    db/                   # 驱动抽象（D1 生产 / SQLite 仅单测）、建表与查询
     rankings/             # 数据组装、增量计算、聚合与排序
     types.ts / utils.ts   # 共享类型与格式化工具
-scripts/snapshot.ts       # 命令行快照入口
+scripts/snapshot.ts       # 命令行快照入口（HTTP 调用 /api/snapshot）
+worker.ts                 # Cloudflare Worker 自定义入口（fetch 透传 + Cron）
+wrangler.jsonc            # Worker / D1 / Assets / Cron 配置
+open-next.config.ts       # OpenNext 构建配置
 openspec/                 # 需求规格与任务清单
-data/pulse.db             # 运行后自动创建（已被 .gitignore 忽略）
+.wrangler/state/          # 本地 D1 数据（自动创建，已 gitignore）
 ```
 
 ## 常见问题
@@ -148,11 +167,11 @@ data/pulse.db             # 运行后自动创建（已被 .gitignore 忽略）
 **Q：Trending 页面解析失败会怎样？**
 GitHub 偶尔会调整 Trending 的 HTML 结构。解析失败时该数据源被标记为不可用，接口降级使用 Search 结果与已有快照，不会返回 500；可查看服务端日志中的 `[trending]` 报错。
 
-**Q：`better-sqlite3` 安装或构建失败？**
-确认 Node 版本为 20/22 LTS，然后删除 `node_modules` 重新 `npm install`；切换 Node 主版本后必须重装原生模块。生产构建已通过 `next.config.ts` 的 `serverExternalPackages` 排除该模块的打包。
+**Q：报错「未找到 D1 绑定 DB」？**
+本地开发需要 `next.config.ts` 顶层的 `initOpenNextCloudflareForDev()`（已内置）以及合法的 `wrangler.jsonc`；线上需要 `wrangler d1 create` 后把真实 `database_id` 填进 `wrangler.jsonc`。`better-sqlite3` 现在只在单测里用（devDependencies），与运行时无关。
 
 **Q：端口 3000 被占用？**
 `npm run dev -- -p 3939` 或 `npm run start -- -p 3939`。
 
 **Q：数据会提交到 Git 吗？**
-不会。`data/*.db`、`.env`、`.next` 均在 `.gitignore` 中；快照只存在本地。
+不会。`.wrangler/`（本地 D1）、`.open-next/`、`.env`、`.next` 均在 `.gitignore` 中。

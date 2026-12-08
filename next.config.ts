@@ -1,8 +1,17 @@
 import type { NextConfig } from 'next';
+import { initOpenNextCloudflareForDev } from '@opennextjs/cloudflare';
+
+/**
+ * 让 `next dev` 也能拿到 Cloudflare 绑定（本地 D1 模拟库）。
+ *
+ * 数据层已经改为 D1：src/lib/db/d1.ts 通过 `getCloudflareContext()` 取 env.DB。
+ * 这个调用会在开发时用 wrangler 的 getPlatformProxy 起一个本地 miniflare，
+ * 从而在 `npm run dev` 下也能读写本地 D1（数据文件在 .wrangler/ 下）。
+ * 必须在 next.config 顶层调用一次，重复调用只会打警告。
+ */
+initOpenNextCloudflareForDev();
 
 const nextConfig: NextConfig = {
-  // better-sqlite3 是原生模块，必须交给 Node 运行时直接加载，避免被打包器处理
-  serverExternalPackages: ['better-sqlite3'],
   images: {
     remotePatterns: [{ protocol: 'https', hostname: 'avatars.githubusercontent.com' }],
   },

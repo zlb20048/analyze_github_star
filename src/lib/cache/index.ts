@@ -2,7 +2,11 @@ import { readHttpCache, writeHttpCache } from '../db';
 import type { CachedResult } from '../types';
 
 /**
- * 两级缓存：进程内 Map（快）+ SQLite（跨进程/重启可用）。
+ * 两级缓存：进程内 Map（快）+ 数据库 http_cache 表（跨隔离实例/重启可用）。
+ *
+ * 在 Cloudflare Workers 上，进程内 Map 的生命周期只到当前 isolate，随时可能被回收；
+ * 真正保证「重启后仍不重复打上游」的是 http_cache 表（本地为 D1/miniflare）。
+ *
  * 关键设计：上游失败时返回「已过期但存在」的旧数据并标记 stale，
  * 让界面可以降级展示而不是直接报错。
  */
@@ -46,7 +50,7 @@ export async function withCache<T>(
     return { value: mem.value as T, stale: false, fetchedAt: mem.fetchedAt };
   }
 
-  const persisted = readHttpCache(key);
+  const persisted = await readHttpCache(key);
   const persistedFresh = persisted ? new Date(persisted.expiresAt).getTime() > now : false;
   if (persisted && persistedFresh) {
     const entry: MemoryEntry = {
@@ -72,11 +76,11 @@ export async function withCache<T>(
       const entry: MemoryEntry = { value, fetchedAt, expiresAt: now + ttlMs };
       memory.set(key, entry);
       try {
-        writeHttpCache(key, value, ttlMs);
+        await writeHttpCache(key, value, ttlMs);
       } catch (cacheError) {
         // 持久化失败只影响跨进程复用，不影响本次返回值；
         // 更不能把它当成上游失败，否则会把新鲜数据误标为 stale。
-        console.warn(`[cache] 写入 SQLite 缓存失败（key=${key}）：`, cacheError);
+        console.warn(`[cache] 写入持久缓存失败（key=${key}）：`, cacheError);
       }
       return { value, stale: false, fetchedAt };
     } catch (error) {

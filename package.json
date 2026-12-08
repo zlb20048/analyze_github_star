@@ -5,13 +5,16 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
+    "build:node": "next build",
     "start": "next start",
     "test": "vitest run",
     "test:watch": "vitest",
+    "preview": "opennextjs-cloudflare build && opennextjs-cloudflare preview",
+    "deploy": "opennextjs-cloudflare build && opennextjs-cloudflare deploy",
+    "cf-typegen": "wrangler types --env-interface CloudflareEnv cloudflare-env.d.ts",
     "snapshot": "tsx scripts/snapshot.ts"
   },
   "dependencies": {
-    "better-sqlite3": "^13.2.0",
     "cheerio": "^1.2.0",
     "echarts": "^6.1.0",
     "next": "^16.5.1",
@@ -21,14 +24,17 @@
     "zod": "^4.1.12"
   },
   "devDependencies": {
+    "@opennextjs/cloudflare": "^1.20.20",
     "@tailwindcss/postcss": "^4.3.5",
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^22.18.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
+    "better-sqlite3": "^13.2.0",
     "tailwindcss": "^4.3.5",
     "tsx": "^4.20.0",
     "typescript": "^5.9.0",
-    "vitest": "^5.1.2"
+    "vitest": "^5.1.2",
+    "wrangler": "^4.171.1"
   }
 }

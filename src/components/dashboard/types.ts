@@ -10,8 +10,9 @@ import type {
  * 页面层使用的接口响应类型。
  *
  * 这里刻意不从 `@/lib/rankings/service` 导入 DashboardResult：
- * service 会间接依赖 better-sqlite3，虽然 `import type` 会被编译期擦除，
- * 但把前端类型与后端实现解耦，可以避免以后误把运行时值带进客户端包。
+ * service 会间接依赖服务端专有的数据库访问层（D1 绑定、node 内置模块等），
+ * 虽然 `import type` 会被编译期擦除，但把前端类型与后端实现解耦，
+ * 可以避免以后误把运行时值带进客户端包。
  */
 export type RankingsResponse = DashboardData & {
   /** 筛选后（截断前）的总数 */

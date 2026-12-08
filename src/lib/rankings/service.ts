@@ -1,7 +1,8 @@
 import {
   getEarliestSnapshotDate,
-  getRankAt,
+  getRanksAt,
   getRepo,
+  getSnapshotHistories,
   getSnapshotHistory,
   recordSnapshots,
   upsertRepos,
@@ -333,8 +334,8 @@ function diffDays(from: string, to: string): number {
  * 计算覆盖天数：最早快照当天算第 1 天。
  * 例如最早快照在 6 天前，覆盖天数为 7，恰好满足 weekly 窗口的差值条件。
  */
-function computeCoverageDays(): number {
-  const earliest = getEarliestSnapshotDate();
+async function computeCoverageDays(): Promise<number> {
+  const earliest = await getEarliestSnapshotDate();
   if (!earliest) return 0;
   return Math.max(1, diffDays(earliest, todayUtc()) + 1);
 }
@@ -364,9 +365,15 @@ export async function getDashboardData(params: DashboardParams = {}): Promise<Da
 
   // 快照点总数用于 sources.snapshots，反映本地历史积累程度
   let snapshotPoints = 0;
+  // 一次性批量取回整池仓库的历史：逐个 getSnapshotHistory 在 Workers 上就是
+  // 几十次到 D1 的往返，首屏会明显变慢（批读见 db.getSnapshotHistories）
+  const historyMap = await getSnapshotHistories(
+    pool.repos.map((repo) => repo.fullName),
+    historyDays,
+  );
   // 逐仓库计算增量：Trending 名次与 Search 元数据在 loadRepoPool 中已按 fullName 合并
   const ranked: RankedRepo[] = pool.repos.map((repo) => {
-    const history = getSnapshotHistory(repo.fullName, historyDays);
+    const history = historyMap.get(repo.fullName) ?? [];
     snapshotPoints += history.length;
     const trend = pool.trending.get(repo.fullName);
     const { delta, source } = computeDelta(repo.stars, history, window, trend?.delta);
@@ -403,8 +410,10 @@ export async function getDashboardData(params: DashboardParams = {}): Promise<Da
   const hasAnyFilter = Boolean(filters.language || filters.topic || filters.keyword);
   if (dimension === 'star-delta' && window !== 'all' && !hasAnyFilter) {
     const previousDate = daysAgo(WINDOWS[window].days);
+    // 一次取回上一同日整张榜的名次，避免逐条查询（同 getSnapshotHistories 的理由）
+    const previousRanks = await getRanksAt(window, previousDate);
     items.forEach((item, index) => {
-      const previousRank = getRankAt(item.fullName, window, previousDate);
+      const previousRank = previousRanks.get(item.fullName) ?? null;
       // 正数表示名次上升（例如上次第 14、本次第 10 → +4）
       item.rankDelta = previousRank == null ? null : previousRank - (index + 1);
     });
@@ -460,7 +469,7 @@ export async function getDashboardData(params: DashboardParams = {}): Promise<Da
     // 两条上游都失败（包括缓存也救不回来）时才算 degraded：
     // 此时榜单是空的、updatedAt 也是空字符串，前端应展示错误与重试，而不是「实时但没数据」。
     degraded: !pool.trendingOk && !pool.searchOk,
-    coverageDays: computeCoverageDays(),
+    coverageDays: await computeCoverageDays(),
     sources: {
       trending: pool.trendingOk,
       search: pool.searchOk,
@@ -492,14 +501,14 @@ function needsDetailEnrichment(repo: RepoRecord | null): boolean {
  */
 export async function getRepoDetail(fullName: string, windowParam?: string): Promise<RepoDetail | null> {
   const window = normaliseWindow(windowParam);
-  let repo = getRepo(fullName);
+  let repo = await getRepo(fullName);
 
   if (needsDetailEnrichment(repo)) {
     try {
       const detail = await fetchRepoDetail(fullName);
-      upsertRepos([detail.value]);
+      await upsertRepos([detail.value]);
       // 重新读库而不是直接用 detail：upsert 可能触发字段合并规则，以库内结果为准
-      repo = getRepo(fullName) ?? detail.value;
+      repo = (await getRepo(fullName)) ?? detail.value;
     } catch (error) {
       // 404 属于正常业务结果（上游没有这个仓库），不当作告警；其余失败打印出来便于排查
       if (!(error instanceof RepoNotFoundError)) {
@@ -512,7 +521,7 @@ export async function getRepoDetail(fullName: string, windowParam?: string): Pro
 
   if (!repo) return null;
 
-  const history = getSnapshotHistory(fullName, DETAIL_HISTORY_DAYS);
+  const history = await getSnapshotHistory(fullName, DETAIL_HISTORY_DAYS);
   const scopedHistory =
     window === 'all'
       ? []
@@ -527,7 +536,7 @@ export async function getRepoDetail(fullName: string, windowParam?: string): Pro
  * 无快照时返回空数组而不是 null：调用方（含 API 层）可以统一按「暂无历史」处理，
  * 无需再区分「仓库不存在」与「仓库存在但尚未采集」两种状态。
  */
-export function getRepoHistory(fullName: string, days = 30): SnapshotPoint[] {
+export async function getRepoHistory(fullName: string, days = 30): Promise<SnapshotPoint[]> {
   return getSnapshotHistory(fullName, days);
 }
 
@@ -597,10 +606,10 @@ async function runSnapshot(window: TimeWindow): Promise<SnapshotResult> {
   // 其余仓库（来自 Search，或 Trending+Search 都命中、已被 Search 字段覆盖）数据完整，照常全量写入。
   const trendingOnlyRepos = pool.repos.filter((repo) => pool.trendingOnlyFullNames.has(repo.fullName));
   const enrichedRepos = pool.repos.filter((repo) => !pool.trendingOnlyFullNames.has(repo.fullName));
-  if (trendingOnlyRepos.length > 0) upsertRepos(trendingOnlyRepos, { partial: true });
-  if (enrichedRepos.length > 0) upsertRepos(enrichedRepos);
+  if (trendingOnlyRepos.length > 0) await upsertRepos(trendingOnlyRepos, { partial: true });
+  if (enrichedRepos.length > 0) await upsertRepos(enrichedRepos);
 
-  recordSnapshots(
+  await recordSnapshots(
     date,
     window,
     sorted.map((repo, index) => ({

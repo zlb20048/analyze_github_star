@@ -1,0 +1,34 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "github-pulse",
+  // 自定义入口：在 OpenNext 生成的 fetch 处理器之外补一个 scheduled（Cron）导出
+  "main": "worker.ts",
+  "compatibility_date": "2026-12-01",
+  // nodejs_compat：Next 运行时与 D1 绑定需要；global_fetch_strictly_public：禁止内部 fetch 回环到公网
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "assets": {
+    "directory": ".open-next/assets",
+    "binding": "ASSETS"
+  },
+  // D1 绑定名必须与 src/lib/db/d1.ts 中读取的 env.DB 一致
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "github-pulse",
+      // 占位 UUID：本地开发（wrangler dev / next dev）只用本地模拟库，不会用到它；
+      // 部署前执行 `wrangler d1 create github-pulse` 后把真实 id 填到这里。
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ],
+  // 每天 02:17 UTC（北京时间 10:17）跑一次快照，给「增量覆盖率」与 rankDelta 攒历史
+  "triggers": {
+    "crons": ["17 2 * * *"]
+  },
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    // 让 OpenNext 在 Worker 里按生产环境加载 .env / .env.production
+    "NEXTJS_ENV": "production"
+  }
+}

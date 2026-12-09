@@ -467,6 +467,30 @@ export function DashboardView() {
   );
 
   const showRankDelta = dimension === 'star-delta' && timeWindow !== 'all';
+
+  /**
+   * 「全部时间」+ 「新星仓库」是一对没有意义的组合：
+   * 全部窗口没有「新建」语义（服务端按契约返回空的 newRepos），
+   * 选到一起时榜单永远为空，空态还会误导用户「换一个更长的时间窗口」——已经是最长。
+   * 所以谁后选谁赢：后选的维度/窗口把另一个自动纠正到最近的合法值，并给一条 info 提示。
+   */
+  const handleWindowChange = (nextWindow: TimeWindow) => {
+    if (nextWindow === 'all' && dimension === 'new-repos') {
+      updateParams({ window: 'all', dimension: undefined });
+      pushToast('info', '「全部时间」不区分新建仓库，已切换回 Star 增量榜');
+      return;
+    }
+    updateParams({ window: nextWindow === 'weekly' ? undefined : nextWindow });
+  };
+
+  const handleDimensionChange = (nextDimension: RankingDimension) => {
+    if (nextDimension === 'new-repos' && timeWindow === 'all') {
+      updateParams({ dimension: 'new-repos', window: 'monthly' });
+      pushToast('info', '「全部时间」不区分新建仓库，已切到本月');
+      return;
+    }
+    updateParams({ dimension: nextDimension === 'star-delta' ? undefined : nextDimension });
+  };
   const activeFilters = hasActiveFilters(filters);
 
   // 所有维度的 data.items 都已由后端按 limit 截断；new-repos 维度的 items
@@ -504,8 +528,8 @@ export function DashboardView() {
         loading={status === 'loading' || refreshing}
         snapshotting={snapshotting}
         upstreamDown={upstreamUnavailable}
-        onWindowChange={(w) => updateParams({ window: w === 'weekly' ? undefined : w })}
-        onDimensionChange={(d) => updateParams({ dimension: d === 'star-delta' ? undefined : d })}
+        onWindowChange={handleWindowChange}
+        onDimensionChange={handleDimensionChange}
         onRefresh={() => setReloadToken((t) => t + 1)}
         onSnapshot={handleSnapshot}
       />
@@ -623,8 +647,16 @@ export function DashboardView() {
                   />
                 ) : tableItems.length === 0 ? (
                   <EmptyState
-                    title="该窗口暂无新星仓库"
-                    description="换一个更长的时间窗口，或清除筛选后再看看。"
+                    title={
+                      dimension === 'new-repos' && timeWindow === 'all'
+                        ? '「全部时间」不区分新建仓库'
+                        : '该窗口暂无新星仓库'
+                    }
+                    description={
+                      dimension === 'new-repos' && timeWindow === 'all'
+                        ? '请选择今日 / 本周 / 本月，或清除筛选后再看看。'
+                        : '换一个更长的时间窗口，或清除筛选后再看看。'
+                    }
                     actionLabel="切换到本月"
                     onAction={() => updateParams({ window: 'monthly' })}
                   />

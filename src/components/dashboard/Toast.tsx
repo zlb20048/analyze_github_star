@@ -7,7 +7,8 @@ import { AlertIcon, CheckIcon } from '@/components/ui/icons';
 /** Toast 消息结构 */
 export interface ToastMessage {
   id: number;
-  tone: 'success' | 'error';
+  /** info 用于「参数被你选的组合自动纠正了」这类非错误提示 */
+  tone: 'success' | 'error' | 'info';
   text: string;
 }
 
@@ -66,7 +67,12 @@ function ToastItem({
       {toast.tone === 'success' ? (
         <CheckIcon className="mt-0.5 size-4 shrink-0 text-success" />
       ) : (
-        <AlertIcon className="mt-0.5 size-4 shrink-0 text-danger" />
+        <AlertIcon
+          className={cn(
+            'mt-0.5 size-4 shrink-0',
+            toast.tone === 'info' ? 'text-accent-2' : 'text-danger',
+          )}
+        />
       )}
       <span className="text-ink">{toast.text}</span>
     </div>

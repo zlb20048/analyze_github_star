@@ -54,6 +54,28 @@ test.describe('GitHub Pulse 仪表盘', () => {
     await expect(rankingArea(page).first()).toBeVisible({ timeout: FIRST_PAINT_TIMEOUT });
   });
 
+  test('「全部时间」与新星仓库不会同时存在，切换维度会自动纠正窗口', async ({ page }) => {
+    await page.goto('/?window=all');
+    await expect(rankingArea(page).first()).toBeVisible({ timeout: FIRST_PAINT_TIMEOUT });
+
+    // 全部窗口没有「新建」语义，服务端按契约返回空数组；
+    // 若前端不纠正，用户会看到一个永远为空、且提示「换更长的时间窗口」的死胡同。
+    await page
+      .getByRole('group', { name: '榜单维度' })
+      .getByRole('button', { name: '新星仓库' })
+      .click();
+
+    await expect(page).toHaveURL(/dimension=new-repos/);
+    await expect(page).toHaveURL(/window=monthly/);
+    await expect(page.locator('tbody tr').first()).toBeVisible({ timeout: FIRST_PAINT_TIMEOUT });
+
+    // 反方向同理：在新星仓库里点「全部」会退回 Star 增量榜，而不是留下空榜单
+    await page.getByRole('group', { name: '时间窗口' }).getByRole('button', { name: '全部' }).click();
+    await expect(page).toHaveURL(/window=all/);
+    await expect(page).not.toHaveURL(/dimension=new-repos/);
+    await expect(page.locator('tbody tr').first()).toBeVisible({ timeout: FIRST_PAINT_TIMEOUT });
+  });
+
   test('关键词筛选会同步到 URL，并且可以一键清除', async ({ page }) => {
     await page.goto('/');
     await expect(page.locator('tbody tr').first()).toBeVisible({ timeout: FIRST_PAINT_TIMEOUT });

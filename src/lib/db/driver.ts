@@ -78,6 +78,8 @@ export const SCHEMA_SQL = `
     fetched_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
   );
+
+  CREATE INDEX IF NOT EXISTS idx_http_cache_expires ON http_cache(expires_at);
 `;
 
 /**

@@ -55,13 +55,18 @@ export default {
     ctx: WorkerExecutionContext,
   ) => {
     const startedAt = new Date(controller.scheduledTime).toISOString();
-    for (const window of CRON_WINDOWS) {
+    for (const [index, window] of CRON_WINDOWS.entries()) {
+      // 最后一个窗口顺带做一次过期缓存清理：一天一次足够，且复用同一次 Cron 触发
+      const isLast = index === CRON_WINDOWS.length - 1;
       try {
         const response = await openNextWorker.fetch(
-          new Request(`${INTERNAL_ORIGIN}/api/snapshot?window=${window}`, {
-            method: 'POST',
-            headers: { 'x-scheduled-at': startedAt },
-          }),
+          new Request(
+            `${INTERNAL_ORIGIN}/api/snapshot?window=${window}${isLast ? '&prune=1' : ''}`,
+            {
+              method: 'POST',
+              headers: { 'x-scheduled-at': startedAt },
+            },
+          ),
           env,
           ctx,
         );

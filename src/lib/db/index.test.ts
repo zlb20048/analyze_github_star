@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { RepoRecord } from '../types';
 import { setDbDriver } from './driver';
-import { getRepo, upsertRepos } from './index';
+import { getDbStats, getRepo, pruneHttpCache, readHttpCache, upsertRepos, writeHttpCache } from './index';
 import { createSqliteDriver } from './sqlite-driver';
 
 /**
@@ -119,5 +119,46 @@ describe('upsertRepos partial 语义 (P0-1)', () => {
     expect(row?.createdAt).toBeNull();
     expect(row?.topics).toEqual([]);
     expect(row?.stars).toBe(100);
+  });
+});
+
+describe('http_cache 维护', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+
+  it('pruneHttpCache 只清理保留期外过期的行，刚过期与仍有效的行都保留', async () => {
+    // 三条：8 天前过期（应删）、1 小时前过期（保留期内的 stale 兜底）、仍有效
+    await writeHttpCache('prune:ancient', { v: 1 }, -8 * DAY);
+    await writeHttpCache('prune:recent', { v: 2 }, -60 * 60 * 1000);
+    await writeHttpCache('prune:live', { v: 3 }, DAY);
+
+    await pruneHttpCache();
+
+    expect(await readHttpCache('prune:ancient')).toBeNull();
+    expect(await readHttpCache('prune:recent')).not.toBeNull();
+    expect(await readHttpCache('prune:live')).not.toBeNull();
+  });
+
+  it('pruneHttpCache(0) 清理所有已过期行，有效行不受影响', async () => {
+    await writeHttpCache('prune:expired', { v: 4 }, -1000);
+    await writeHttpCache('prune:fresh', { v: 5 }, DAY);
+
+    await pruneHttpCache(0);
+
+    expect(await readHttpCache('prune:expired')).toBeNull();
+    expect(await readHttpCache('prune:fresh')).not.toBeNull();
+  });
+
+  it('getDbStats 统计行数并按 expires_at 区分有效/过期缓存', async () => {
+    // 两个清理用例可能已经把过期行删光，这里自己造一条，保证断言与用例顺序无关
+    await writeHttpCache('stats:expired', { v: 0 }, -1000);
+    await writeHttpCache('stats:live', { v: 1 }, DAY);
+
+    const stats = await getDbStats();
+
+    // 上面的用例已写入仓库记录，这里只断言「不为 0」以保持用例独立
+    expect(stats.repos).toBeGreaterThan(0);
+    expect(stats.cacheLive).toBeGreaterThan(0);
+    expect(stats.cacheExpired).toBeGreaterThan(0);
+    expect(stats.lastSnapshotDate).toBeNull();
   });
 });

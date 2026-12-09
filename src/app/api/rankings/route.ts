@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
+import { DEFAULT_EDGE_TTL_SECONDS, withEdgeCache } from '@/lib/edge-cache';
 import { getDashboardData, InvalidQueryError } from '@/lib/rankings/service';
 import type { DashboardParams } from '@/lib/rankings/service';
 import type { RankingDimension, TimeWindow } from '@/lib/types';
@@ -48,8 +49,17 @@ function badRequest(message: string): NextResponse {
  * GET /api/rankings
  * 查询参数：window / dimension / language / topic / keyword / limit。
  * 非法 window 或 dimension 返回 400；上游失败会降级为空数据集但仍返回 200。
+ *
+ * 生产环境套一层边缘缓存（默认 30 秒）：同一组参数的榜单在短时间内是稳定的，
+ * 边缘命中可以省掉 D1 读取与榜单重算；本地 Node 运行时该层自动失效。
+ * 响应头 `x-edge-cache: HIT|MISS` 可用于确认命中情况。
  */
-export async function GET(request: Request): Promise<NextResponse> {
+export async function GET(request: Request): Promise<Response> {
+  return withEdgeCache(request, DEFAULT_EDGE_TTL_SECONDS, () => computeRankings(request));
+}
+
+/** 实际生成榜单的逻辑；与缓存层拆开，便于单测直接调用 */
+async function computeRankings(request: Request): Promise<NextResponse> {
   const { searchParams } = new URL(request.url);
 
   const windowParam = optionalText(searchParams.get('window'));

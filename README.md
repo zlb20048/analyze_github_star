@@ -38,6 +38,10 @@ npm run preview
 
 # 5. 单元测试（增量计算、聚合、图表数据转换）
 npm test
+
+# 6. 端到端冒烟（首屏出数据、切窗口、筛选、详情抽屉）
+npm run test:e2e
+# 想直接验证线上部署：E2E_BASE_URL=https://<worker>.workers.dev npm run test:e2e
 ```
 
 首次打开页面时数据库为空（空库会在第一次访问时自动建表），页面会自动静默写入一次当日快照；也可以在右上角点「快照」手动触发。历史趋势需要至少 2 天的快照才会出现曲线。
@@ -88,7 +92,10 @@ http_cache (key PK, payload, fetched_at, expires_at)
 | GET | `/api/rankings` | 榜单主接口。参数：`window=daily\|weekly\|monthly\|all`（默认 `weekly`）、`dimension=star-delta\|new-repos\|language\|topic\|owner`（默认 `star-delta`）、`language`、`topic`、`keyword`、`limit`（默认 20，收敛到 1–50）。返回 `DashboardData` + `total` / `limit` / `windowLabel` / `deltaSource` / `deltaSources`。非法 `window` / `dimension` 返回 400。`degraded`（`boolean`）为 `true` 表示 Trending 与 Search 两条上游全部失败，此时 `updatedAt` 为空字符串；与 `stale`（是否用了过期缓存）是两个独立字段。 |
 | GET | `/api/repos/[...slug]` | 仓库详情，`slug = owner/name`，可选 `window`。返回 `{ fullName, repo, window, history, delta, deltaSource }`；不存在返回 404。 |
 | GET | `/api/history` | 快照序列。参数：`fullName=owner/name`、`days`（1–365，默认 30）。无快照返回 `points: []` 而非报错。 |
-| POST | `/api/snapshot` | 抓取并写入快照。请求体可空或 `{ "window": "weekly" }`，默认 `weekly`。成功返回 `{ ok:true, window, date, repos, snapshots, sources }`；仅同源请求允许，跨站 `Origin` 返回 403；两条上游全部失败返回 503 `{ ok:false, error, sources }`；按 window 隔离的进程内防重入（不同窗口互不阻塞）。 |
+| POST | `/api/snapshot` | 抓取并写入快照。`window` 可放查询串或请求体（查询串优先），默认 `weekly`；带 `prune=1` 时顺带清理过期缓存（Daily Cron 用）。成功返回 `{ ok:true, window, date, repos, snapshots, sources }`；仅同源请求允许，跨站 `Origin` 返回 403；两条上游全部失败返回 503 `{ ok:false, error, sources }`；按 window 隔离的进程内防重入（不同窗口互不阻塞）。 |
+| GET | `/api/health` | 健康检查。返回 `{ ok:true, checkedAt, db:{ repos, snapshots, ranks, cacheLive, cacheExpired, lastSnapshotDate } }`；数据库不可用返回 503。可直接接 Uptime 探针。 |
+
+`GET /api/rankings` 在生产 Worker 上套了一层 30 秒边缘缓存（`caches.default`，响应头 `x-edge-cache: HIT|MISS`）。注意 Worker 直接返回的响应不会只凭 `Cache-Control` 进入 Cloudflare 站点缓存，必须显式写 Cache API；本地 Node 运行时该层自动跳过。
 
 示例：
 

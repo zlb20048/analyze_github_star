@@ -15,7 +15,8 @@ npm run dev          # 开发服务器（默认 3000，可用 -- -p 3939 换端�
 npm run preview      # opennextjs-cloudflare build + wrangler dev（真实 Worker 运行时 + 本地 D1）
 npm run deploy       # 构建并部署到 Cloudflare（需先 wrangler login 并填好 database_id）
 npm run build        # 仅 Next 生产构建（Node 侧检查用，不产出 Worker 包）
-npm test             # vitest 全量（6 个文件 / 102 用例）
+npm test             # vitest 全量（7 个文件 / 110 用例，纯 lib 层，不碰网络）
+npm run test:e2e     # Playwright 冒烟（4 条主链路，需本地 dev server 或 E2E_BASE_URL）
 npx tsc --noEmit -p .  # 类型检查（提交前必跑）
 npm run snapshot     # 通过 HTTP 触发 /api/snapshot，默认 daily/weekly/monthly
 npm run snapshot -- --window=weekly   # 只跑单个窗口
@@ -28,6 +29,18 @@ npm run snapshot -- --url=https://<worker>.workers.dev   # 打远程部署
 npx vitest run src/lib/rankings/compute.test.ts
 npx vitest run src/lib/rankings/compute.test.ts -t "快照覆盖窗口"
 ```
+
+端到端测试（`e2e/dashboard.spec.ts`，Playwright + 系统 Chrome，不下载浏览器）：
+
+```bash
+npm run test:e2e                                        # 复用/拉起本地 3000
+E2E_BASE_URL=https://<worker>.workers.dev npm run test:e2e   # 直接打线上
+```
+
+**Next 16 不允许同一目录并行跑两个 dev server**，所以 e2e 固定用 3000 端口：
+已有 dev server 就复用（`reuseExistingServer`），没有才由 Playwright 启动。
+断言只覆盖结构性事实（有行、URL 同步、抽屉可开），不断言具体仓库名或数字——
+数据每天都在变，断言内容会让测试天天红。
 
 OpenSpec（变更管理，见 `openspec/changes/github-pulse-dashboard/`）：
 
@@ -96,7 +109,10 @@ GitHub Search API ──────────────► src/lib/github/s
 - `GET /api/rankings?window=&dimension=&language=&topic=&keyword=&limit=` → `DashboardResult`（`DashboardData` + `total/limit/windowLabel/deltaSource/deltaSources`），定义在 `src/lib/rankings/service.ts`。非法 `window`/`dimension` → 400 并回显合法值；`limit` 收敛到 [1,50]，默认 20；筛选为 AND、大小写不敏感。`DashboardData.degraded`（必填 `boolean`）为 `true` 表示 Trending 与 Search 两条上游**全部**失败（含缓存也救不回）——此时 `updatedAt` 为空字符串，前端必须渲染错误态而不是伪装成「实时空数据」；只要有一条上游成功就是 `false`，与 `stale`（是否在用过期缓存）是两个独立维度。
 - `GET /api/repos/[...slug]`（slug = `owner/name`）→ `{ fullName, repo, window, history, delta, deltaSource }`，未收录返回 404。
 - `GET /api/history?fullName=&days=` → `{ fullName, days, points }`，无快照返回空数组。
-- `POST /api/snapshot` → 仅 POST；跨站请求（`Origin` 与 `Host` 不一致）→ 403 `{error}`；两条上游全部失败 → 503 `{ok:false, error, sources}`；其余失败 → 500 `{error, detail}`；成功 → 200 `{ok:true, window, date, repos, snapshots, sources}`。响应体形状因状态码而异，消费方必须先判状态码再读字段（`SnapshotResponse` 类型全部字段可选）。
+- `POST /api/snapshot?window=&prune=` → 仅 POST；`window` 可放查询串或 JSON 体，**查询串优先**；`prune=1` 顺带清理过期缓存（Cron 用）。跨站请求（`Origin` 与 `Host` 不一致）→ 403 `{error}`；两条上游全部失败 → 503 `{ok:false, error, sources}`；其余失败 → 500 `{error, detail}`；成功 → 200 `{ok:true, window, date, repos, snapshots, sources}`。响应体形状因状态码而异，消费方必须先判状态码再读字段（`SnapshotResponse` 类型全部字段可选）。
+- `GET /api/health` → 200 `{ok:true, checkedAt, db:{repos, snapshots, ranks, cacheLive, cacheExpired, lastSnapshotDate}}`；D1 不可读 → 503 `{ok:false, error, detail}`。只读、无缓存，可直接接 Uptime 探针。
+
+`GET /api/rankings` 生产环境套了一层边缘缓存（`src/lib/edge-cache.ts`，默认 30 秒，响应头 `x-edge-cache: HIT|MISS`）。注意 Cloudflare Workers 直接返回的 Response **不会**只凭 `Cache-Control` 进入站点缓存，必须显式调用 `caches.default`——这层封装就是干这个的；本地 Node 运行时没有 `caches` 全局，该层自动退化为直通。
 
 `GET /api/rankings` 上游失败一律降级（优先用缓存 stale 数据，否则空数据集）但仍返回 200（只有参数错误才是 400），用 `degraded`/`stale` 两个字段表达降级程度；`POST /api/snapshot` 语义不同——它要把采集结果写入数据库，两条上游全失败时没有数据可写，因此直接 503 而不是假装成功。
 
@@ -138,6 +154,7 @@ GitHub Search API ──────────────► src/lib/github/s
 - **必须用 `http://localhost:3000` 访问，不要用 `127.0.0.1` / 局域网 IP / 端口转发域名。** Next 16 的 dev server 默认只放行 `Origin` 为 `localhost`、`*.localhost` 的请求（实现见 `node_modules/next/dist/server/lib/router-utils/block-cross-site-dev.js`），其他来源访问 `/_next/*` 会被打断，HMR 的 WebSocket 直接被拒（raw socket 被 `end('Unauthorized')`，抓包表现为非法 HTTP 响应）。后果极具迷惑性：页面 HTML 与静态 chunk 都返回 200，但 Turbopack 客户端永远不完成引导、React 不水合，于是**永远停在服务端渲染出来的骨架屏**——没有任何 `/api` 请求发出，控制台也没有 `[HMR] connected`。判断方法：正常加载时控制台一定有 `[HMR] connected`。`next.config.ts` 里的 `allowedDevOrigins` 已预置 `127.0.0.1` 等常用入口，改用其它主机名/域名时需自行添加并**重启** dev server（配置热更新不生效）。
 - **不要在 `next dev` 运行期间执行 `npm run build` / `npm run preview`**：它们与 dev server 共用 `.next`，生产构建会重写 dev 的 chunk 与 manifest，可能让运行中的 dev server 变成「chunk 200 但不水合」的坏状态。要在不动用户 dev server 的前提下验证 Cloudflare 构建，把项目 rsync 到同一文件系统的临时目录、`cp -al node_modules`（硬链接，`/tmp` 常是另一设备会失败）后再构建。
 - **D1 的 `exec()` 按行切分执行**：跨行的建表语句会被当成「第一个换行处截断的语句」并报 `D1_EXEC_ERROR ... incomplete input`。本项目因此删掉了驱动里的 `exec`，建表一律拆成 `SCHEMA_STATEMENTS` 走 `batch()`。往 schema 里加表/索引时必须同样保持「一条语句一个元素」。
+- **接口的查询串参数与请求体参数必须都读**：`worker.ts` 的 Cron 用 `?window=` 传窗口，而 `/api/snapshot` 最初只读 JSON 体，结果三个窗口实际都跑了默认窗口，日志却三条都打「完成」——错误完全静默。规则：凡是由内部 Cron/脚本调用的接口，参数解析要显式覆盖两种入口，并写一条 400 校验用例。
 - 本地 D1 数据在 `.wrangler/state/`（已 gitignore）；删掉该目录即清空本地库，下次访问会自动重建表。
 - 本机出网经系统代理（`HTTP_PROXY` / `NODE_USE_ENV_PROXY=1`），Node 22 undici 的 `EnvHttpProxyAgent` 对 `AbortSignal` 的支持不完整，因此 `src/lib/github/client.ts` 用 `Promise.race` 做了独立硬超时兜底，抓取一律走 `ghFetch` / `rawFetch`，**禁止直接裸 `fetch()` 访问外网**。
 

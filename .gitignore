@@ -26,3 +26,7 @@ cloudflare-env.d.ts
 
 # 旧的 better-sqlite3 本地库目录（数据层已迁移到 D1，仅保留忽略规则防止误提交）
 data/
+
+# Playwright 端到端测试产物
+test-results/
+playwright-report/

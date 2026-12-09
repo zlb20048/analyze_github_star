@@ -325,6 +325,80 @@ export async function readHttpCache(
   }
 }
 
+/**
+ * 过期缓存的保留时长（毫秒）。
+ *
+ * 为什么不是「一过期就删」：`withCache` 在上游失败时会读取过期条目做 stale 降级，
+ * 立刻删掉等于把最近一次的可用数据也丢了；保留 7 天既能兜住上游长时间故障，
+ * 又不会让表无限增长。
+ */
+const CACHE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * 清理很久以前就过期的缓存行。
+ *
+ * 背景：http_cache 只增不减，而每个隔离环境的 TTL 是固定的，
+ * 日积月累后表会越滚越大（D1 按行读取计费）。清理动作放在 Cron 快照流程里，
+ * 一天一次足够；重复执行是幂等的。
+ *
+ * @param retentionMs 过期后仍保留的时长，默认 7 天
+ */
+export async function pruneHttpCache(retentionMs: number = CACHE_RETENTION_MS): Promise<void> {
+  const database = await ensureSchema();
+  const cutoff = new Date(Date.now() - retentionMs).toISOString();
+  await database.run('DELETE FROM http_cache WHERE expires_at < ?', [cutoff]);
+}
+
+/** 健康检查需要的库内统计 */
+export interface DbStats {
+  repos: number;
+  snapshots: number;
+  ranks: number;
+  /** 仍在 TTL 内的缓存条目数 */
+  cacheLive: number;
+  /** 已过期但仍在保留期内的缓存条目数（长期偏高说明清理没跑） */
+  cacheExpired: number;
+  /** 最近一次快照日期（UTC，YYYY-MM-DD）；从未快照时为 null */
+  lastSnapshotDate: string | null;
+}
+
+/**
+ * 一次查询取回健康检查所需的全部统计。
+ *
+ * 用标量子查询拼成单条 SQL：Workers 里每次 D1 往返都是真实网络跳，
+ * 拆成 5 条语句会让健康检查慢上一个量级。
+ */
+export async function getDbStats(): Promise<DbStats> {
+  const database = await ensureSchema();
+  const now = new Date().toISOString();
+  const row = await database.first<{
+    repos: number;
+    snapshots: number;
+    ranks: number;
+    cache_live: number;
+    cache_expired: number;
+    last_snapshot_date: string | null;
+  }>(
+    `SELECT
+       (SELECT COUNT(*) FROM repos)                        AS repos,
+       (SELECT COUNT(*) FROM snapshots)                    AS snapshots,
+       (SELECT COUNT(*) FROM ranks)                        AS ranks,
+       (SELECT COUNT(*) FROM http_cache WHERE expires_at >= ?) AS cache_live,
+       (SELECT COUNT(*) FROM http_cache WHERE expires_at <  ?) AS cache_expired,
+       (SELECT MAX(date) FROM snapshots)                   AS last_snapshot_date`,
+    [now, now],
+  );
+
+  return {
+    repos: row?.repos ?? 0,
+    snapshots: row?.snapshots ?? 0,
+    ranks: row?.ranks ?? 0,
+    cacheLive: row?.cache_live ?? 0,
+    cacheExpired: row?.cache_expired ?? 0,
+    lastSnapshotDate: row?.last_snapshot_date ?? null,
+  };
+}
+
 /** 写入/覆盖缓存条目 */
 export async function writeHttpCache(key: string, payload: unknown, ttlMs: number): Promise<void> {
   const database = await ensureSchema();

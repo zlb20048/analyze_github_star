@@ -1,0 +1,88 @@
+import { expect, test } from '@playwright/test';
+
+/**
+ * 仪表盘冒烟测试：只验证「用户能看见真实数据」这条主链路。
+ *
+ * 刻意不做像素级断言：数据来自 GitHub，仓库名单每天都在变，
+ * 断言具体仓库名或数字会让测试天天红。这里只断言结构性事实
+ * （有行、URL 同步、抽屉能打开），这类断言才是回归防线。
+ */
+
+/** 首屏等待上限：冷启动要抓上游，本地实测 3~15 秒 */
+const FIRST_PAINT_TIMEOUT = 60_000;
+
+/** 榜单区的两种「结果态」：有行，或明确的空态标题（骨架屏不算） */
+function rankingArea(page: import('@playwright/test').Page) {
+  return page
+    .locator('tbody tr')
+    .first()
+    .or(page.getByRole('heading', { name: /无匹配数据|该窗口暂无新星仓库/ }));
+}
+
+test.describe('GitHub Pulse 仪表盘', () => {
+  // 同一浏览器上下文串行跑，避免每个用例都重新走一遍冷启动
+  test.describe.configure({ mode: 'serial' });
+
+  test('首屏能渲染出真实榜单，而不是停在骨架屏', async ({ page }) => {
+    // 历史故障（ECharts 加载失败、HMR 被拦）都会在页面报错里冒头，必须在 goto 之前监听
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+
+    await page.goto('/');
+
+    // 骨架屏是「功能没跑通」的症状，这里必须是真正的表格行
+    await expect(page.locator('tbody tr').first()).toBeVisible({ timeout: FIRST_PAINT_TIMEOUT });
+
+    // 榜单区标题存在（证明进入了结果态而非空态）
+    await expect(page.getByRole('heading', { level: 2 }).first()).toBeVisible();
+
+    // KPI 卡片应该已经填上数字（骨架态下没有数值节点）
+    await expect(page.getByText('语言数')).toBeVisible();
+
+    await page.waitForTimeout(1_000);
+    expect(errors).toEqual([]);
+  });
+
+  test('切换时间窗口会把状态写进 URL 并刷新榜单', async ({ page }) => {
+    await page.goto('/?window=weekly');
+    await expect(page.locator('tbody tr').first()).toBeVisible({ timeout: FIRST_PAINT_TIMEOUT });
+
+    await page.getByRole('group', { name: '时间窗口' }).getByRole('button', { name: '今日' }).click();
+
+    await expect(page).toHaveURL(/window=daily/);
+    // 结果态：要么有行，要么明确的空态提示；不允许回到骨架屏
+    await expect(rankingArea(page).first()).toBeVisible({ timeout: FIRST_PAINT_TIMEOUT });
+  });
+
+  test('关键词筛选会同步到 URL，并且可以一键清除', async ({ page }) => {
+    await page.goto('/');
+    await expect(page.locator('tbody tr').first()).toBeVisible({ timeout: FIRST_PAINT_TIMEOUT });
+
+    const search = page.getByRole('textbox', { name: '按关键词搜索仓库名或描述' });
+    await search.fill('react');
+
+    // 输入有 400ms 防抖，URL 同步后才代表请求已带上条件
+    await expect(page).toHaveURL(/keyword=react/, { timeout: 10_000 });
+
+    // 空态里也有一个「清除筛选」（无结果时引导用户放宽条件），这里要的是工具栏上那个
+    await page.getByRole('button', { name: '清除筛选' }).first().click();
+    await expect(page).not.toHaveURL(/keyword=/);
+  });
+
+  test('点击榜单行会打开仓库详情抽屉', async ({ page }) => {
+    await page.goto('/');
+    await expect(page.locator('tbody tr').first()).toBeVisible({ timeout: FIRST_PAINT_TIMEOUT });
+
+    await page.locator('tbody tr').first().click();
+
+    const drawer = page.getByRole('dialog', { name: '仓库详情' });
+    await expect(drawer).toBeVisible();
+    // 详情里必须有去 GitHub 的出口，这是抽屉的核心用途
+    await expect(drawer.getByRole('link', { name: '在 GitHub 中打开' })).toBeVisible({
+      timeout: 30_000,
+    });
+
+    await drawer.getByRole('button', { name: '关闭', exact: true }).click();
+    await expect(drawer).toBeHidden();
+  });
+});

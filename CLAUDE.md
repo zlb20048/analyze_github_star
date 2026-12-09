@@ -15,7 +15,7 @@ npm run dev          # 开发服务器（默认 3000，可用 -- -p 3939 换端�
 npm run preview      # opennextjs-cloudflare build + wrangler dev（真实 Worker 运行时 + 本地 D1）
 npm run deploy       # 构建并部署到 Cloudflare（需先 wrangler login 并填好 database_id）
 npm run build        # 仅 Next 生产构建（Node 侧检查用，不产出 Worker 包）
-npm test             # vitest 全量（7 个文件 / 110 用例，纯 lib 层，不碰网络）
+npm test             # vitest 全量（8 个文件 / 127 用例，纯 lib 层，不碰网络）
 npm run test:e2e     # Playwright 冒烟（4 条主链路，需本地 dev server 或 E2E_BASE_URL）
 npx tsc --noEmit -p .  # 类型检查（提交前必跑）
 npm run snapshot     # 通过 HTTP 触发 /api/snapshot，默认 daily/weekly/monthly
@@ -58,7 +58,7 @@ GitHub Search API ──────────────► src/lib/github/s
                                                               │
                           src/lib/rankings/service.ts ◄───────┘
                           ├─ 合并候选池 → getSnapshotHistory → computeDelta
-                          ├─ matchesFilters → sortRanked / aggregate*
+                          ├─ matchesFilters → 交给 build-ranking（纯函数）
                           └─ 写 repos / snapshots / ranks（快照时）
                                                               │
                     src/app/api/{rankings,repos,history,snapshot}
@@ -67,6 +67,8 @@ GitHub Search API ──────────────► src/lib/github/s
                                                               │
       src/components/charts/*（纯 props 展示，内部不发请求）
 ```
+
+榜单口径单独收在 `src/lib/rankings/build-ranking.ts`（纯函数，无 IO）：`buildRanking({window, dimension, limit, filtered, hasAnyFilter, previousRanks})` 一次产出 `items/total/newRepos/languages/topics/owners/totals/deltaSources/deltaSource`。`service.ts` 只负责查数据（候选池、历史名次、覆盖率），排名规则一律不在 IO 层——改排序、改正名次变化、改聚合基数时改这一个文件，`build-ranking.test.ts` 是它的回归网；`needsRankDelta()` 同时供 service 判断「要不要多打一次历史名次查询」。
 
 ### 增量口径（最容易被改坏的规则）
 

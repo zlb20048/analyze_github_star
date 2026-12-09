@@ -20,14 +20,8 @@ import type {
   TrendingEntry,
 } from '../types';
 import { DIMENSIONS, TIME_WINDOWS, WINDOWS, daysAgo, isTimeWindow, todayUtc } from '../utils';
-import {
-  aggregateLanguages,
-  aggregateOwners,
-  aggregateTopics,
-  computeDelta,
-  matchesFilters,
-  sortRanked,
-} from './compute';
+import { buildRanking, needsRankDelta } from './build-ranking';
+import { computeDelta, matchesFilters, sortRanked } from './compute';
 
 /**
  * 仪表盘数据组装层。
@@ -311,17 +305,6 @@ async function loadRepoPool(
   };
 }
 
-/** 新建仓库维度使用的 star 降序排序（并列时按全名升序，保证结果稳定） */
-function sortByStarsDesc(items: RankedRepo[]): RankedRepo[] {
-  return [...items].sort((a, b) => b.stars - a.stars || a.fullName.localeCompare(b.fullName));
-}
-
-/** 判断仓库是否在窗口内创建；createdAt 缺失时一律视为「非新建」 */
-function isCreatedWithin(repo: RepoRecord, sinceDate: string): boolean {
-  if (!repo.createdAt) return false;
-  return repo.createdAt.slice(0, 10) >= sinceDate;
-}
-
 /** 计算两个 YYYY-MM-DD 之间的整天数差 */
 function diffDays(from: string, to: string): number {
   const start = Date.parse(`${from}T00:00:00Z`);
@@ -390,80 +373,28 @@ export async function getDashboardData(params: DashboardParams = {}): Promise<Da
   // 增量只依赖单个仓库自身，与筛选无关，保持单一顺序可以让 totals 与各项聚合都来自同一份数据。
   const filtered = ranked.filter((repo) => matchesFilters(repo, filters));
 
-  // 新建仓库维度：按 spec 要求按当前 star 降序，而不是按窗口增量
-  let items = dimension === 'new-repos' ? sortByStarsDesc(filtered) : sortRanked(filtered, window);
-
-  // newRepos 始终返回窗口内新建仓库（all 窗口没有「新建」语义，返回空数组）
-  const newRepos =
-    window === 'all' ? [] : sortByStarsDesc(filtered.filter((repo) => isCreatedWithin(repo, daysAgo(WINDOWS[window].days))));
-
-  // new-repos 维度直接复用上面按窗口创建时间算出的 newRepos，
-  // 保证「榜单 items」与「newRepos 卡片」展示的是同一批仓库、同一种 star 排序。
-  if (dimension === 'new-repos') {
-    items = newRepos;
-  }
-
-  // rankDelta 只在「没有任何筛选条件」时有意义：
-  // 当前名次用的是筛选后 items 的下标，而历史名次来自未筛选的全局 ranks 表；
-  // 一旦存在筛选，两者口径不可比，继续相减只会得到无意义的大数字（P1-6）。
-  // 前端在 rankDelta 为 null 时显示「—」，因此这里不计算、直接留 null 即可。
+  // 排名口径（排序字段、窗口内新建、名次变化、聚合基数、来源归纳）是纯函数，
+  // 放在 build-ranking 层便于单测；这里只负责判断要不要多打一次历史名次查询。
   const hasAnyFilter = Boolean(filters.language || filters.topic || filters.keyword);
-  if (dimension === 'star-delta' && window !== 'all' && !hasAnyFilter) {
-    const previousDate = daysAgo(WINDOWS[window].days);
-    // 一次取回上一同日整张榜的名次，避免逐条查询（同 getSnapshotHistories 的理由）
-    const previousRanks = await getRanksAt(window, previousDate);
-    items.forEach((item, index) => {
-      const previousRank = previousRanks.get(item.fullName) ?? null;
-      // 正数表示名次上升（例如上次第 14、本次第 10 → +4）
-      item.rankDelta = previousRank == null ? null : previousRank - (index + 1);
-    });
-  }
+  const previousRanks = needsRankDelta(dimension, window, hasAnyFilter)
+    ? // 一次取回上一同日整张榜的名次，避免逐条查询（同 getSnapshotHistories 的理由）
+      await getRanksAt(window, daysAgo(WINDOWS[window].days))
+    : null;
 
-  // total 是全量结果数，page 才是当前页；limit 已在入口处收敛，这里无需再次截断
-  const total = items.length;
-  const page = items.slice(0, limit);
-
-  // 聚合口径必须与被展示的榜单同源：新星仓库维度只展示「窗口内新建」的仓库，
-  // 若聚合仍按整个候选池计算，环形图会显示「语言分布」却统计了表格里没有的仓库。
-  // 其它维度的 items 就是 filtered 的排序结果，两者等价。
-  const aggregateBase = dimension === 'new-repos' ? items : filtered;
-  const languages = aggregateLanguages(aggregateBase);
-  const topics = aggregateTopics(aggregateBase);
-  const owners = aggregateOwners(aggregateBase);
-
-  // 增量来源计数基于实际返回的条目，前端据此提示「快照历史是否足够」
-  const deltaSources: Record<DeltaSource, number> = { snapshot: 0, trending: 0, insufficient: 0 };
-  for (const item of page) deltaSources[item.deltaSource] += 1;
-
-  // 取出现次数最多的来源作为整体口径：界面只展示一句提示，必须给出单一答案；
-  // 并列时保留先遍历到的（snapshot > trending > insufficient），因为快照口径最可信。
-  let dominantSource: DeltaSource = 'insufficient';
-  let dominantCount = 0;
-  for (const [source, count] of Object.entries(deltaSources) as Array<[DeltaSource, number]>) {
-    if (count > dominantCount) {
-      dominantCount = count;
-      dominantSource = source;
-    }
-  }
-
-  // 汇总口径针对「筛选后的全量结果」而非当前页，避免翻页时总数跳动
-  const totals = {
-    repos: filtered.length,
-    delta: filtered.reduce((sum, repo) => sum + (repo.delta ?? 0), 0),
-    stars: filtered.reduce((sum, repo) => sum + repo.stars, 0),
-    newRepos: newRepos.length,
-    languages: languages.length,
-  };
+  const ranking = buildRanking({
+    window,
+    dimension,
+    limit,
+    filtered,
+    hasAnyFilter,
+    previousRanks,
+  });
 
   return {
     window,
     dimension,
-    items: page,
-    newRepos,
-    languages,
-    topics,
-    owners,
-    totals,
+    // 榜单部分（items/total/聚合/totals/来源归纳）整体来自纯函数层，这里不再逐字段搬运
+    ...ranking,
     // pool.fetchedAt 为 null 时说明两条上游从未成功过，不能用当前时间伪装成「刚刚更新」，
     // 用空字符串表达「没有真实抓取时间」；前端据此与 degraded 一起渲染错误态（P1-5）。
     updatedAt: pool.fetchedAt ?? '',
@@ -479,11 +410,8 @@ export async function getDashboardData(params: DashboardParams = {}): Promise<Da
       search: pool.searchOk,
       snapshots: snapshotPoints,
     },
-    total,
     limit,
     windowLabel: WINDOWS[window].label,
-    deltaSource: dominantSource,
-    deltaSources,
   };
 }
 

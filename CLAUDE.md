@@ -155,6 +155,7 @@ GitHub Search API ──────────────► src/lib/github/s
 - **不要在 `next dev` 运行期间执行 `npm run build` / `npm run preview`**：它们与 dev server 共用 `.next`，生产构建会重写 dev 的 chunk 与 manifest，可能让运行中的 dev server 变成「chunk 200 但不水合」的坏状态。要在不动用户 dev server 的前提下验证 Cloudflare 构建，把项目 rsync 到同一文件系统的临时目录、`cp -al node_modules`（硬链接，`/tmp` 常是另一设备会失败）后再构建。
 - **D1 的 `exec()` 按行切分执行**：跨行的建表语句会被当成「第一个换行处截断的语句」并报 `D1_EXEC_ERROR ... incomplete input`。本项目因此删掉了驱动里的 `exec`，建表一律拆成 `SCHEMA_STATEMENTS` 走 `batch()`。往 schema 里加表/索引时必须同样保持「一条语句一个元素」。
 - **接口的查询串参数与请求体参数必须都读**：`worker.ts` 的 Cron 用 `?window=` 传窗口，而 `/api/snapshot` 最初只读 JSON 体，结果三个窗口实际都跑了默认窗口，日志却三条都打「完成」——错误完全静默。规则：凡是由内部 Cron/脚本调用的接口，参数解析要显式覆盖两种入口，并写一条 400 校验用例。
+- **库把函数 `toString()` 内联进 HTML 的写法在 Worker 上会炸**：Worker 产物经 esbuild 的 keepNames 变换后，序列化出的函数体会带上 `__name(fn, "fn")` 调用，浏览器里没有这个 helper，于是 `ReferenceError: __name is not defined`——只在线上出现，本地 dev 完全正常。next-themes 的引导脚本正是这种写法，已由 `src/components/theme/ThemeBootstrap.tsx`（手写纯 JS 字符串）替代，并给 `ThemeProvider` 传 `scriptProps={{ type: 'application/json' }}` 让它那段坏脚本不再执行。新增依赖或升级主题/分析类库后，务必用线上地址跑一遍 `E2E_BASE_URL=... npm run test:e2e`（用例会把 pageerror 当成失败）。
 - 本地 D1 数据在 `.wrangler/state/`（已 gitignore）；删掉该目录即清空本地库，下次访问会自动重建表。
 - 本机出网经系统代理（`HTTP_PROXY` / `NODE_USE_ENV_PROXY=1`），Node 22 undici 的 `EnvHttpProxyAgent` 对 `AbortSignal` 的支持不完整，因此 `src/lib/github/client.ts` 用 `Promise.race` 做了独立硬超时兜底，抓取一律走 `ghFetch` / `rawFetch`，**禁止直接裸 `fetch()` 访问外网**。
 

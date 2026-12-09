@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import type { ReactNode } from 'react';
 import { Geist, Geist_Mono } from 'next/font/google';
 import { ThemeProvider } from 'next-themes';
+import { ThemeBootstrap } from '@/components/theme/ThemeBootstrap';
 import './globals.css';
 
 /**
@@ -46,11 +47,21 @@ export default function RootLayout({ children }: { children: ReactNode }) {
       className={`${geistSans.variable} ${geistMono.variable}`}
     >
       <body className="min-h-screen antialiased">
+        {/* 自己注入主题引导脚本，位置必须在所有内容之前，见 ThemeBootstrap 的注释 */}
+        <ThemeBootstrap />
         <ThemeProvider
           attribute="class"
           defaultTheme="dark"
           enableSystem
           disableTransitionOnChange
+          /**
+           * 让 next-themes 自带的引导脚本失效：
+           * 它把内部函数 toString() 内联进 HTML，Worker 产物经 esbuild keepNames 处理后
+           * 会带上 `__name(...)` 调用，浏览器里直接抛 ReferenceError。
+           * 换成 application/json 后浏览器不会执行这段文本，主题改由 ThemeBootstrap 负责，
+           * ThemeProvider 只在 hydration 之后负责切换与持久化。
+           */
+          scriptProps={{ type: 'application/json' }}
         >
           {children}
         </ThemeProvider>

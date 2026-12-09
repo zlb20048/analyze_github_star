@@ -423,9 +423,13 @@ export async function getDashboardData(params: DashboardParams = {}): Promise<Da
   const total = items.length;
   const page = items.slice(0, limit);
 
-  const languages = aggregateLanguages(filtered);
-  const topics = aggregateTopics(filtered);
-  const owners = aggregateOwners(filtered);
+  // 聚合口径必须与被展示的榜单同源：新星仓库维度只展示「窗口内新建」的仓库，
+  // 若聚合仍按整个候选池计算，环形图会显示「语言分布」却统计了表格里没有的仓库。
+  // 其它维度的 items 就是 filtered 的排序结果，两者等价。
+  const aggregateBase = dimension === 'new-repos' ? items : filtered;
+  const languages = aggregateLanguages(aggregateBase);
+  const topics = aggregateTopics(aggregateBase);
+  const owners = aggregateOwners(aggregateBase);
 
   // 增量来源计数基于实际返回的条目，前端据此提示「快照历史是否足够」
   const deltaSources: Record<DeltaSource, number> = { snapshot: 0, trending: 0, insufficient: 0 };

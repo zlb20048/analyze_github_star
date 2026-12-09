@@ -28,10 +28,10 @@ function chartLoading(height: number): () => ReactNode {
   return () => <div className="skeleton w-full rounded-lg" style={{ height }} />;
 }
 
-const DeltaBarChart = dynamic(
-  () => import('@/components/charts/DeltaBarChart').then((m) => m.DeltaBarChart),
+const MetricBarChart = dynamic(
+  () => import('@/components/charts/MetricBarChart').then((m) => m.MetricBarChart),
   { ssr: false, loading: chartLoading(480) },
-) as ComponentType<import('@/components/charts/DeltaBarChart').DeltaBarChartProps>;
+) as ComponentType<import('@/components/charts/MetricBarChart').MetricBarChartProps>;
 
 const LanguageDonutChart = dynamic(
   () => import('@/components/charts/LanguageDonutChart').then((m) => m.LanguageDonutChart),
@@ -82,7 +82,7 @@ function ChartCard({
 /**
  * 图表下方的「快捷仓库列表」。
  *
- * 为什么需要它：ECharts 图表组件本身不暴露点击回调（已确认 DeltaBarChart /
+ * 为什么需要它：ECharts 图表组件本身不暴露点击回调（已确认 MetricBarChart /
  * LanguageDonutChart 等均无 onClick/onSelect），且本任务禁止修改图表组件；
  * 为满足「图表卡片点击某仓库可打开详情抽屉」的交互要求，这里在图表下方
  * 附加一份可点击的 Top N 仓库快捷入口，复用同一份数据，不侵入图表内部。
@@ -130,13 +130,19 @@ export interface ChartsGridProps {
  * 12–13px，信息密度下降但可读性明显提升——仪表盘是「看」而不是「塞」。
  */
 export function ChartsGrid({ data, trendPoints, trendRepoName, onOpenDetail }: ChartsGridProps) {
+  // 新星仓库维度的排名字段是总 star，且这批仓库大多没有增量记录；
+  // 若仍画增量，就会出现「表格 20 行、图上却说暂无数据」的矛盾（用户反馈过）。
+  const barMetric = data.dimension === 'new-repos' ? 'stars' : 'delta';
   const topDelta = data.items.slice(0, 20);
   const topForTrend = data.items.slice(0, 6);
 
   return (
     <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-      <ChartCard title="Star 增量 Top 20" hint={data.window === 'all' ? '累计' : '窗口内'}>
-        <DeltaBarChart repos={topDelta} limit={20} height={480} />
+      <ChartCard
+        title={barMetric === 'stars' ? 'Star 总数 Top 20' : 'Star 增量 Top 20'}
+        hint={barMetric === 'stars' ? '新星仓库内按 Star' : data.window === 'all' ? '累计' : '窗口内'}
+      >
+        <MetricBarChart repos={topDelta} metric={barMetric} limit={20} height={480} />
         <QuickRepoList repos={topDelta.slice(0, 8)} onOpenDetail={onOpenDetail} />
       </ChartCard>
 

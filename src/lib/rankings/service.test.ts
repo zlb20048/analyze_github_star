@@ -279,6 +279,30 @@ describe('getDashboardData 增量与降级', () => {
     expect(data.items.map((item) => item.fullName)).toEqual(['a/fresh']);
     expect(data.totals.newRepos).toBe(1);
   });
+
+  it('new-repos 维度的聚合只统计窗口内新建仓库，与榜单同源', async () => {
+    // 老仓库语言是 Go、新仓库是 Rust：环形图必须只说 Rust，
+    // 否则图表统计的仓库在表格里根本看不到。
+    const fresh = makeRepo({
+      fullName: 'a/fresh',
+      stars: 100,
+      language: 'Rust',
+      createdAt: `${daysAgo(1)}T10:00:00Z`,
+    });
+    const older = makeRepo({
+      fullName: 'b/older',
+      stars: 900,
+      language: 'Go',
+      createdAt: `${daysAgo(30)}T10:00:00Z`,
+    });
+    upstreamMocks.fetchTrending.mockResolvedValue(cached([]));
+    upstreamMocks.searchRepos.mockResolvedValue(cached([older, fresh]));
+
+    const data = await getDashboardData({ dimension: 'new-repos', window: 'weekly' });
+
+    expect(data.languages.map((item) => item.language)).toEqual(['Rust']);
+    expect(data.languages.reduce((sum, item) => sum + item.count, 0)).toBe(1);
+  });
 });
 
 describe('仓库详情与历史', () => {

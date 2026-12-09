@@ -76,6 +76,20 @@ test.describe('GitHub Pulse 仪表盘', () => {
     await expect(page.locator('tbody tr').first()).toBeVisible({ timeout: FIRST_PAINT_TIMEOUT });
   });
 
+  test('新星仓库维度的条形图改用 Star 总数口径，不再显示暂无增量数据', async ({ page }) => {
+    await page.goto('/?dimension=new-repos&window=weekly');
+    await expect(page.locator('tbody tr').first()).toBeVisible({ timeout: FIRST_PAINT_TIMEOUT });
+
+    // 新星仓库大多没有 Trending 增量：旧实现在这里显示「暂无增量数据」，
+    // 与下方 20 行表格自相矛盾。现在卡片标题与柱值都改按总 Star。
+    await expect(page.getByText('Star 总数 Top 20')).toBeVisible();
+    await expect(page.getByText('Star 增量 Top 20')).toHaveCount(0);
+    await expect(page.getByText('暂无增量数据')).toHaveCount(0);
+
+    // 图表是 canvas，DOM 里读不到数值，只能确认绘图区真的画出来了
+    await expect(page.locator('canvas').first()).toBeVisible({ timeout: FIRST_PAINT_TIMEOUT });
+  });
+
   test('关键词筛选会同步到 URL，并且可以一键清除', async ({ page }) => {
     await page.goto('/');
     await expect(page.locator('tbody tr').first()).toBeVisible({ timeout: FIRST_PAINT_TIMEOUT });

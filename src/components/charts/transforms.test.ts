@@ -4,7 +4,7 @@ import {
   STAR_BIN_BOUNDARIES,
   ageInYears,
   buildAgeScatter,
-  buildDeltaBars,
+  buildMetricBars,
   buildLanguageSlices,
   buildRadarComparison,
   buildStarHistogram,
@@ -60,9 +60,9 @@ describe('ageInYears', () => {
   });
 });
 
-describe('buildDeltaBars', () => {
+describe('buildMetricBars', () => {
   it('空数组返回空结果', () => {
-    expect(buildDeltaBars([])).toEqual({ entries: [], excluded: 0 });
+    expect(buildMetricBars([])).toEqual({ entries: [], excluded: 0 });
   });
 
   it('排除 delta 为 null 的仓库并计数', () => {
@@ -71,7 +71,7 @@ describe('buildDeltaBars', () => {
       makeRepo({ fullName: 'b/two', delta: null }),
       makeRepo({ fullName: 'c/three', delta: 20 }),
     ];
-    const result = buildDeltaBars(repos);
+    const result = buildMetricBars(repos);
     expect(result.entries.map((entry) => entry.fullName)).toEqual(['c/three', 'a/one']);
     expect(result.excluded).toBe(1);
   });
@@ -80,8 +80,8 @@ describe('buildDeltaBars', () => {
     const repos = [1, 5, 3, 2, 4].map((delta, index) =>
       makeRepo({ fullName: `o/r${index}`, delta }),
     );
-    const result = buildDeltaBars(repos, 3);
-    expect(result.entries.map((entry) => entry.delta)).toEqual([5, 4, 3]);
+    const result = buildMetricBars(repos, 3);
+    expect(result.entries.map((entry) => entry.metricValue)).toEqual([5, 4, 3]);
   });
 
   it('0 与负增量使用最小可见长度并标记 nonPositive，但保留真实值', () => {
@@ -90,16 +90,16 @@ describe('buildDeltaBars', () => {
       makeRepo({ fullName: 'b/zero', delta: 0 }),
       makeRepo({ fullName: 'c/negative', delta: -20 }),
     ];
-    const result = buildDeltaBars(repos);
+    const result = buildMetricBars(repos);
     const [max, zero, negative] = result.entries;
     expect(max.value).toBe(100);
     expect(max.nonPositive).toBe(false);
     // 最小可见长度 = 最大正增量 * 2%
     expect(zero.value).toBeCloseTo(2);
-    expect(zero.delta).toBe(0);
+    expect(zero.metricValue).toBe(0);
     expect(zero.nonPositive).toBe(true);
     expect(negative.value).toBeCloseTo(2);
-    expect(negative.delta).toBe(-20);
+    expect(negative.metricValue).toBe(-20);
     expect(negative.nonPositive).toBe(true);
   });
 
@@ -108,9 +108,34 @@ describe('buildDeltaBars', () => {
       makeRepo({ fullName: 'a/zero', delta: 0 }),
       makeRepo({ fullName: 'b/neg', delta: -5 }),
     ];
-    const result = buildDeltaBars(repos);
+    const result = buildMetricBars(repos);
     expect(result.entries.every((entry) => entry.value > 0)).toBe(true);
     expect(result.entries.every((entry) => entry.nonPositive)).toBe(true);
+  });
+
+  it('stars 口径按 Star 总数降序，且不因 delta 为 null 排除任何仓库', () => {
+    // 新星仓库来自 Search，通常没有增量记录；此时图表仍必须能画出来
+    const repos = [
+      makeRepo({ fullName: 'a/low', stars: 340, delta: null }),
+      makeRepo({ fullName: 'b/high', stars: 9_800, delta: null }),
+      makeRepo({ fullName: 'c/mid', stars: 1_200, delta: 12 }),
+    ];
+    const result = buildMetricBars(repos, 20, 'stars');
+    expect(result.entries.map((entry) => entry.fullName)).toEqual(['b/high', 'c/mid', 'a/low']);
+    expect(result.entries.map((entry) => entry.metricValue)).toEqual([9_800, 1_200, 340]);
+    expect(result.excluded).toBe(0);
+  });
+
+  it('stars 口径下 0 star 仍给最小可见长度，但不标记为异常', () => {
+    const repos = [
+      makeRepo({ fullName: 'a/hot', stars: 1_000, delta: null }),
+      makeRepo({ fullName: 'b/zero', stars: 0, delta: null }),
+    ];
+    const result = buildMetricBars(repos, 20, 'stars');
+    const zero = result.entries[1];
+    expect(zero.metricValue).toBe(0);
+    expect(zero.value).toBeCloseTo(20);
+    expect(zero.nonPositive).toBe(true);
   });
 });
 

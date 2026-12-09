@@ -38,62 +38,88 @@ export function ageInYears(createdAt: string | null | undefined, now: Date = new
 }
 
 /* ------------------------------------------------------------------ */
-/* 增量排行条形图                                                      */
+/* 排行条形图（窗口增量 / Star 总数共用）                                */
 /* ------------------------------------------------------------------ */
 
+/**
+ * 条形图度量口径。
+ *
+ * - `delta`：窗口内 Star 增量，用于 Star 增量榜；
+ * - `stars`：仓库当前 Star 总数，用于「新星仓库」榜——这一维度的排名字段就是总 star，
+ *   而且新仓库大多来自 Search（没有 Trending 增量、快照历史也不足），
+ *   若仍按增量取值，整张图会因为没有一条有效增量而变成「暂无数据」。
+ */
+export type BarMetric = 'delta' | 'stars';
+
 /** 条形图中的一条仓库记录 */
-export interface DeltaBarEntry {
+export interface BarEntry {
   fullName: string;
-  /** 真实增量，保留原始值用于标签与 tooltip */
-  delta: number;
-  /** 用于绘制条长的展示值：非正增量会被抬到最小可见长度 */
+  /** 度量的真实值（增量或 star 总数），保留原始值用于标签与 tooltip */
+  metricValue: number;
+  /** 用于绘制条长的展示值：非正值会被抬到最小可见长度 */
   value: number;
-  /** 增量为 0 或负数：需要中性色 + 最小可见长度，而不是画成不存在的条 */
+  /** 度量值为 0 或负数：需要中性色 + 最小可见长度，而不是画成不存在的条 */
   nonPositive: boolean;
 }
 
-/** 增量条形图转换结果 */
-export interface DeltaBarsResult {
-  entries: DeltaBarEntry[];
-  /** 因 delta 为 null（数据不足）被排除的仓库数量 */
+/** 排行条形图转换结果 */
+export interface BarsResult {
+  entries: BarEntry[];
+  /** 因度量缺失（例如增量为 null）被排除的仓库数量；`stars` 口径下恒为 0 */
   excluded: number;
 }
 
+/** 取出某个仓库在当前口径下的度量值；增量缺失返回 null（无法表达） */
+function metricValueOf(repo: RankedRepo, metric: BarMetric): number | null {
+  if (metric === 'stars') return repo.stars;
+  return typeof repo.delta === 'number' && Number.isFinite(repo.delta) ? repo.delta : null;
+}
+
 /**
- * 将榜单转换为增量条形图数据。
+ * 将榜单转换为排行条形图数据（增量榜与新星仓库榜共用）。
  *
- * 排序与截断：按增量降序取前 limit 个；增量为 null 的仓库无法在「增量」语义下表达，
- * 直接排除并计数，让组件可以提示「已排除 N 个数据不足的仓库」。
+ * 排序与截断：按度量值降序取前 limit 个；`delta` 口径下增量为 null 的仓库无法表达，
+ * 直接排除并计数，让组件可以提示「已排除 N 个数据不足的仓库」；
+ * `stars` 口径下每个仓库都有 star 数，不会排除任何记录。
  *
- * 尺度选择：这里使用**线性**尺度而不是对数。规格要求「条长与增量成正比」，
- * 且同一窗口内的增量单位一致、量级通常在同一数量级内，线性最符合直觉。
+ * 尺度选择：这里使用**线性**尺度而不是对数。规格要求「条长与度量成正比」，
+ * 且同一窗口内的数值单位一致、量级通常在同一数量级内，线性最符合直觉。
  * 对数尺度会把 1 与 10 的视觉差距压得过大，反而误导读者。
  *
- * 非正增量处理：0 与负数没有可绘制的长度，但完全省略会让人误以为仓库不在榜单里。
- * 因此把展示值抬到「最大正增量 × 2%」作为最小可见长度，同时用 nonPositive 标记，
- * 组件据此换中性色，并在标签上显示真实数值（含负号）。
+ * 非正值处理：0 与负数（增量可能为负）没有可绘制的长度，但完全省略会让人误以为
+ * 仓库不在榜单里。因此把展示值抬到「最大值 × 2%」作为最小可见长度，同时用
+ * nonPositive 标记，组件据此换中性色，并在标签上显示真实数值（含负号）。
  */
-export function buildDeltaBars(repos: RankedRepo[], limit = 20): DeltaBarsResult {
-  const valid = repos.filter((repo) => typeof repo.delta === 'number' && Number.isFinite(repo.delta));
+export function buildMetricBars(
+  repos: RankedRepo[],
+  limit = 20,
+  metric: BarMetric = 'delta',
+): BarsResult {
+  const valid = repos.filter((repo) => metricValueOf(repo, metric) !== null);
   const excluded = repos.length - valid.length;
   const sorted = valid
     .slice()
-    .sort((a, b) => (b.delta ?? 0) - (a.delta ?? 0) || b.stars - a.stars || a.fullName.localeCompare(b.fullName))
+    .sort(
+      (a, b) =>
+        (metricValueOf(b, metric) ?? 0) - (metricValueOf(a, metric) ?? 0) ||
+        b.stars - a.stars ||
+        a.fullName.localeCompare(b.fullName),
+    )
     .slice(0, Math.max(0, limit));
 
-  const maxPositive = sorted.reduce((max, repo) => Math.max(max, repo.delta ?? 0), 0);
-  // 全为非正增量时给一个固定的 1，保证每条都还有可见长度
+  const maxPositive = sorted.reduce((max, repo) => Math.max(max, metricValueOf(repo, metric) ?? 0), 0);
+  // 全部为非正值时给一个固定的 1，保证每条都还有可见长度
   const minVisible = maxPositive > 0 ? maxPositive * 0.02 : 1;
 
   return {
     excluded,
     entries: sorted.map((repo) => {
-      const delta = repo.delta as number;
+      const metricValue = metricValueOf(repo, metric) as number;
       return {
         fullName: repo.fullName,
-        delta,
-        value: delta > 0 ? delta : minVisible,
-        nonPositive: delta <= 0,
+        metricValue,
+        value: metricValue > 0 ? metricValue : minVisible,
+        nonPositive: metricValue <= 0,
       };
     }),
   };

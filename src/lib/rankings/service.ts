@@ -322,6 +322,19 @@ async function loadRepoPool(
     if (!richer) trendingOnlyFullNames.add(entry.repo.fullName);
   }
 
+  // 用库内记录回填 Trending 占位字段。
+  // 快照后的 enrichMissingMetadata 已经把详情写进 repos 表，但候选池是按上游
+  // 实时响应现拼的：Trending 没有 createdAt/pushedAt/license/topics，直接用池里的
+  // 空值会让榜单里这些仓库长期显示「元数据缺失」（年龄散点图被排除、主题筛选漏配），
+  // 补全就白做了。只对确实是占位来源的仓库读一次批量查询，代价可控。
+  if (trendingOnlyFullNames.size > 0) {
+    const stored = await getRepos([...trendingOnlyFullNames]);
+    for (const row of stored) {
+      const current = repoMap.get(row.fullName);
+      if (current) repoMap.set(row.fullName, fillFromStored(current, row));
+    }
+  }
+
   return {
     repos: [...repoMap.values()],
     trending,
@@ -331,6 +344,26 @@ async function loadRepoPool(
     searchOk,
     searchStale,
     fetchedAt,
+  };
+}
+
+/**
+ * 把库内已补全的元数据回填到上游返回的记录上。
+ *
+ * 只填空缺字段（创建时间、最近推送、许可证、主题、issue 数），不覆盖上游给的值：
+ * star/fork 由 Trending 实时给出，比库内快照新；description 等文本以搜索接口为准。
+ * 这样即使补全数据是几分钟前写入的，也不会让榜单出现回退。
+ */
+function fillFromStored(repo: RepoRecord, stored: RepoRecord): RepoRecord {
+  return {
+    ...repo,
+    createdAt: repo.createdAt ?? stored.createdAt,
+    pushedAt: repo.pushedAt ?? stored.pushedAt,
+    license: repo.license ?? stored.license,
+    // 空数组表示「上游没给」，不是「确实没有主题」，因此只有库里有时才替换
+    topics: repo.topics.length > 0 ? repo.topics : stored.topics,
+    // Trending 缺少 issue 数时会被当成 0，同样用库内非零值补齐
+    issues: repo.issues > 0 ? repo.issues : stored.issues,
   };
 }
 

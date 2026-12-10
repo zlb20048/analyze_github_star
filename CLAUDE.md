@@ -15,7 +15,7 @@ npm run dev          # 开发服务器（默认 3000，可用 -- -p 3939 换端�
 npm run preview      # opennextjs-cloudflare build + wrangler dev（真实 Worker 运行时 + 本地 D1）
 npm run deploy       # 构建并部署到 Cloudflare（需先 wrangler login 并填好 database_id）
 npm run build        # 仅 Next 生产构建（Node 侧检查用，不产出 Worker 包）
-npm test             # vitest 全量（8 个文件 / 149 用例，纯 lib 层，不碰网络）
+npm test             # vitest 全量（8 个文件 / 151 用例，纯 lib 层，不碰网络）
 npm run test:e2e     # Playwright 冒烟（8 条链路，含历史快照视图；需本地 dev server 或 E2E_BASE_URL）
 npx tsc --noEmit -p .  # 类型检查（提交前必跑）
 npm run snapshot     # 通过 HTTP 触发 /api/snapshot，默认 daily/weekly/monthly
@@ -124,6 +124,7 @@ GitHub Search API ──────────────► src/lib/github/s
 - `/api/snapshot` 是唯一会消耗上游配额**并写库**的入口，因此除跨站校验外还有共享令牌：`isSnapshotAuthorized(headers)` 接受 `Authorization: Bearer <token>` 或 `x-snapshot-token`（Bearer 优先），逐字符 XOR 累积做常量时间比较，返回值只有 reason、**绝不回显令牌**。`SNAPSHOT_TOKEN` 未配置时返回 `ok + missing-config` 并只 warn 一次——这是本地开发路径，生产必须配置（`wrangler secret put SNAPSHOT_TOKEN`）；`worker.ts` 的 Cron 与 `scripts/snapshot.ts` 都只在环境里有该变量时才附加头。
 - **页面上的「快照」按钮在配置令牌后必然 401**（浏览器不可能持有密钥）。前端据此把按钮锁死并提示「数据由每日定时任务自动更新」，同时跳过惰性自动快照；这是刻意取舍，不是 bug。
 - 每次快照写库**之后**调用 `enrichMissingMetadata(pool.repos, 60)`：只挑 `createdAt`/`pushedAt` 缺失的仓库，去重、串行 `fetchRepoDetail` + `upsertRepos`，单条失败只计数并 warn，绝不抛出。顺序不能反——补全放到写快照之前，慢请求会把写入时点拖过 UTC 日界，`date` 就会落到错误的一天。
+- 补全写进 `repos` 表，而候选池是每次按上游实时响应现拼的，所以 `loadRepoPool` 末尾必须用 `getRepos()` 把库内记录**回填**到 Trending 独有仓库上（`fillFromStored`，只填空缺字段，不覆盖上游的 star/fork/description）。漏了这一步，补全只对详情抽屉生效，榜单/年龄散点图里这些仓库仍显示「元数据缺失」。
 
 ## API 契约
 - `GET /api/rankings?window=&dimension=&language=&topic=&keyword=&limit=&date=` → `DashboardResult`（`DashboardData` + `total/limit/windowLabel/deltaSource/deltaSources`），定义在 `src/lib/rankings/service.ts`。非法 `window`/`dimension`/`date` → 400 并回显合法值；`date` 合法但无快照 → 404 `{error:'该日期没有快照', date}`；`limit` 收敛到 [1,50]，默认 20；筛选为 AND、大小写不敏感。`DashboardData.degraded`（必填 `boolean`）为 `true` 表示 Trending 与 Search 两条上游**全部**失败（含缓存也救不回）——此时 `updatedAt` 为空字符串，前端必须渲染错误态而不是伪装成「实时空数据」；只要有一条上游成功就是 `false`，与 `stale`（是否在用过期缓存）是两个独立维度。

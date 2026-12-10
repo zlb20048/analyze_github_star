@@ -790,3 +790,73 @@ describe('getHistoricalDashboardData 历史快照榜单', () => {
     expect(data.snapshotDate).toBeNull();
   });
 });
+
+describe('getDashboardData 回填库内已补全的元数据', () => {
+  it('Trending 独有仓库用库内补全的 createdAt/topics 覆盖占位值', async () => {
+    const trendingRepo = makeRepo({
+      fullName: 'trend/only',
+      createdAt: null,
+      pushedAt: null,
+      license: null,
+      topics: [],
+      issues: 0,
+    });
+    upstreamMocks.fetchTrending.mockResolvedValue(cached([makeTrending(trendingRepo, 120, 1)]));
+    upstreamMocks.searchRepos.mockResolvedValue(cached([]));
+    // 快照后的 enrichMissingMetadata 已把详情写进 repos 表
+    dbMocks.getRepos.mockResolvedValue([
+      makeRepo({
+        fullName: 'trend/only',
+        createdAt: '2025-10-30T11:49:48Z',
+        pushedAt: '2026-12-10T01:34:13Z',
+        license: 'Apache-2.0',
+        topics: ['agent', 'memory'],
+        issues: 42,
+      }),
+    ]);
+
+    const data = await getDashboardData({ window: 'weekly', limit: 5 });
+
+    const item = data.items[0];
+    expect(item.createdAt).toBe('2025-10-30T11:49:48Z');
+    expect(item.pushedAt).toBe('2026-12-10T01:34:13Z');
+    expect(item.license).toBe('Apache-2.0');
+    expect(item.topics).toEqual(['agent', 'memory']);
+    expect(item.issues).toBe(42);
+    // 只对 Trending 独有的仓库查库，Search 已带完整元数据的不必再读
+    expect(dbMocks.getRepos).toHaveBeenCalledWith(['trend/only']);
+  });
+
+  it('上游已有值的字段不被库内旧数据覆盖', async () => {
+    const rich = makeRepo({
+      fullName: 'search/hit',
+      createdAt: '2026-01-01T00:00:00Z',
+      pushedAt: '2026-06-01T00:00:00Z',
+      topics: ['kubernetes'],
+      issues: 7,
+    });
+    const trendingOnly = makeRepo({ fullName: 'trend/only', createdAt: null, topics: [] });
+    upstreamMocks.fetchTrending.mockResolvedValue(
+      cached([makeTrending(rich, 100, 1), makeTrending(trendingOnly, 50, 2)]),
+    );
+    upstreamMocks.searchRepos.mockResolvedValue(cached([rich]));
+    dbMocks.getRepos.mockResolvedValue([
+      makeRepo({
+        fullName: 'trend/only',
+        createdAt: '2024-01-01T00:00:00Z',
+        topics: ['stale'],
+        // 库内 issue 数为 0，不应把上游的 0 覆盖成奇怪的负数或旧值
+        issues: 0,
+      }),
+    ]);
+
+    const data = await getDashboardData({ window: 'weekly', limit: 5 });
+    const byName = new Map(data.items.map((item) => [item.fullName, item]));
+
+    expect(byName.get('search/hit')?.topics).toEqual(['kubernetes']);
+    expect(byName.get('search/hit')?.issues).toBe(7);
+    // Trend 独有仓库拿到库内创建时间，但 issue 数保持上游的 0（库里也是 0）
+    expect(byName.get('trend/only')?.createdAt).toBe('2024-01-01T00:00:00Z');
+    expect(byName.get('trend/only')?.issues).toBe(5);
+  });
+});

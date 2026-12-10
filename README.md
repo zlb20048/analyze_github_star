@@ -5,6 +5,7 @@
 - **一条命令上线**：部署形态是 Cloudflare Workers + D1（`@opennextjs/cloudflare`），本地开发用 miniflare 提供的本地 D1，无需自建数据库。
 - **增量口径可解释**：快照差值 > Trending 官方增量 > 数据不足，界面会明确标注「官方」徽标或「—」。
 - **完整交互**：URL 可复现筛选、仓库详情抽屉、明暗主题、骨架屏 / 错误重试 / 空态 / 过期提示。
+- **历史回看**：快照按天积累后，工具栏可直接选择历史日期回看当日榜单（历史视图不显示增量、禁用写入快照）。
 
 ## 技术栈
 
@@ -39,7 +40,7 @@ npm run preview
 # 5. 单元测试（增量计算、聚合、图表数据转换）
 npm test
 
-# 6. 端到端冒烟（首屏出数据、切窗口、筛选、详情抽屉）
+# 6. 端到端冒烟（首屏出数据、切窗口、筛选、详情抽屉、历史快照视图）
 npm run test:e2e
 # 想直接验证线上部署：E2E_BASE_URL=https://<worker>.workers.dev npm run test:e2e
 ```
@@ -51,8 +52,9 @@ npm run test:e2e
 | 变量 | 必填 | 说明 |
 | --- | --- | --- |
 | `GITHUB_TOKEN` | 否 | GitHub Personal Access Token（无需任何 scope，公开数据只读即可）。不配置时 GitHub API 配额为 60 次/小时、Search API 10 次/分钟；配置后提升到 5000 次/小时、Search 30 次/分钟。 |
+| `SNAPSHOT_TOKEN` | 线上必填 | `/api/snapshot` 的共享令牌（`Authorization: Bearer` 或 `x-snapshot-token`）。未配置时服务端放行并打印一次警告，仅适用于本地开发；线上不配置等于把「消耗配额 + 写库」的能力对外开放。 |
 
-`.env` / `.env.local` 会被 Next.js 自动加载；浏览器请求链路上的代码在服务端执行，因此配置的是服务端变量。部署到 Cloudflare 时改用 `wrangler secret put GITHUB_TOKEN`（OpenNext 会把字符串绑定写进 `process.env`）。
+`.env` / `.env.local` 会被 Next.js 自动加载；浏览器请求链路上的代码在服务端执行，因此配置的是服务端变量。部署到 Cloudflare 时改用 `wrangler secret put GITHUB_TOKEN` 与 `wrangler secret put SNAPSHOT_TOKEN`（OpenNext 会把字符串绑定写进 `process.env`）。
 
 **线上务必配置 Token**：Cloudflare 的出口 IP 是共享的，匿名配额（60 次/小时）很容易被别人用完，表现为频繁降级。
 
@@ -89,10 +91,11 @@ http_cache (key PK, payload, fetched_at, expires_at)
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/rankings` | 榜单主接口。参数：`window=daily\|weekly\|monthly\|all`（默认 `weekly`）、`dimension=star-delta\|new-repos\|language\|topic\|owner`（默认 `star-delta`）、`language`、`topic`、`keyword`、`limit`（默认 20，收敛到 1–50）。返回 `DashboardData` + `total` / `limit` / `windowLabel` / `deltaSource` / `deltaSources`。非法 `window` / `dimension` 返回 400。`degraded`（`boolean`）为 `true` 表示 Trending 与 Search 两条上游全部失败，此时 `updatedAt` 为空字符串；与 `stale`（是否用了过期缓存）是两个独立字段。 |
+| GET | `/api/rankings` | 榜单主接口。参数：`window=daily\|weekly\|monthly\|all`（默认 `weekly`）、`dimension=star-delta\|new-repos\|language\|topic\|owner`（默认 `star-delta`）、`language`、`topic`、`keyword`、`limit`（默认 20，收敛到 1–50）、`date=YYYY-MM-DD`（历史快照）。返回 `DashboardData` + `total` / `limit` / `windowLabel` / `deltaSource` / `deltaSources`。非法 `window` / `dimension` / `date` 返回 400；`date` 合法但当天没有快照返回 404。`degraded`（`boolean`）为 `true` 表示 Trending 与 Search 两条上游全部失败，此时 `updatedAt` 为空字符串；与 `stale`（是否用了过期缓存）是两个独立字段。带 `date` 时响应中 `historical: true`、`snapshotDate` 为该日、所有 `delta` 为 `null`（历史快照只存当日名次与总量，没有增量口径）。 |
 | GET | `/api/repos/[...slug]` | 仓库详情，`slug = owner/name`，可选 `window`。返回 `{ fullName, repo, window, history, delta, deltaSource }`；不存在返回 404。 |
 | GET | `/api/history` | 快照序列。参数：`fullName=owner/name`、`days`（1–365，默认 30）。无快照返回 `points: []` 而非报错。 |
-| POST | `/api/snapshot` | 抓取并写入快照。`window` 可放查询串或请求体（查询串优先），默认 `weekly`；带 `prune=1` 时顺带清理过期缓存（Daily Cron 用）。成功返回 `{ ok:true, window, date, repos, snapshots, sources }`；仅同源请求允许，跨站 `Origin` 返回 403；两条上游全部失败返回 503 `{ ok:false, error, sources }`；按 window 隔离的进程内防重入（不同窗口互不阻塞）。 |
+| POST | `/api/snapshot` | 抓取并写入快照。`window` 可放查询串或请求体（查询串优先），默认 `weekly`；带 `prune=1` 时顺带清理过期缓存（Daily Cron 用）。成功返回 `{ ok:true, window, date, repos, snapshots, sources, enriched }`（`enriched` 是快照后元数据补全的 `attempted/succeeded/failed` 统计）。仅同源请求允许，跨站 `Origin` 返回 403；配置 `SNAPSHOT_TOKEN` 后缺少或错误令牌返回 401；两条上游全部失败返回 503 `{ ok:false, error, sources }`；按 window 隔离的进程内防重入（不同窗口互不阻塞）。 |
+| GET | `/api/snapshot-dates` | 可用历史快照日期（降序，最多 90 个）。返回 `{ dates: string[] }`，空库返回空数组；前端据此决定是否显示历史入口。 |
 | GET | `/api/health` | 健康检查。返回 `{ ok:true, checkedAt, db:{ repos, snapshots, ranks, cacheLive, cacheExpired, lastSnapshotDate } }`；数据库不可用返回 503。可直接接 Uptime 探针。 |
 
 `GET /api/rankings` 在生产 Worker 上套了一层 30 秒边缘缓存（`caches.default`，响应头 `x-edge-cache: HIT|MISS`）。注意 Worker 直接返回的响应不会只凭 `Cache-Control` 进入 Cloudflare 站点缓存，必须显式写 Cache API；本地 Node 运行时该层自动跳过。
@@ -104,6 +107,10 @@ curl 'http://localhost:3000/api/rankings?window=weekly&dimension=star-delta&limi
 curl 'http://localhost:3000/api/repos/vercel/next.js?window=monthly'
 curl 'http://localhost:3000/api/history?fullName=vercel/next.js&days=30'
 curl -X POST 'http://localhost:3000/api/snapshot' -H 'Content-Type: application/json' -d '{"window":"weekly"}'
+curl 'http://localhost:3000/api/rankings?window=weekly&date=2026-12-10'
+curl 'http://localhost:3000/api/snapshot-dates'
+# 线上触发快照必须带令牌（与 Cron 使用同一个 secret）
+curl -X POST 'https://<worker>.workers.dev/api/snapshot?window=weekly' -H "Authorization: Bearer $SNAPSHOT_TOKEN"
 ```
 
 ## 定时快照

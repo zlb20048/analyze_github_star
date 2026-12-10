@@ -15,12 +15,13 @@ npm run dev          # 开发服务器（默认 3000，可用 -- -p 3939 换端�
 npm run preview      # opennextjs-cloudflare build + wrangler dev（真实 Worker 运行时 + 本地 D1）
 npm run deploy       # 构建并部署到 Cloudflare（需先 wrangler login 并填好 database_id）
 npm run build        # 仅 Next 生产构建（Node 侧检查用，不产出 Worker 包）
-npm test             # vitest 全量（8 个文件 / 127 用例，纯 lib 层，不碰网络）
-npm run test:e2e     # Playwright 冒烟（4 条主链路，需本地 dev server 或 E2E_BASE_URL）
+npm test             # vitest 全量（8 个文件 / 149 用例，纯 lib 层，不碰网络）
+npm run test:e2e     # Playwright 冒烟（8 条链路，含历史快照视图；需本地 dev server 或 E2E_BASE_URL）
 npx tsc --noEmit -p .  # 类型检查（提交前必跑）
 npm run snapshot     # 通过 HTTP 触发 /api/snapshot，默认 daily/weekly/monthly
 npm run snapshot -- --window=weekly   # 只跑单个窗口
-npm run snapshot -- --url=https://<worker>.workers.dev   # 打远程部署
+npm run snapshot -- --url=https://<worker>.workers.dev   # 打远程部署（线上必须带令牌，见下）
+SNAPSHOT_TOKEN=xxx npm run snapshot -- --url=https://<worker>.workers.dev   # 线上触发方式
 ```
 
 单个测试文件 / 单个用例：
@@ -42,11 +43,11 @@ E2E_BASE_URL=https://<worker>.workers.dev npm run test:e2e   # 直接打线上
 断言只覆盖结构性事实（有行、URL 同步、抽屉可开），不断言具体仓库名或数字——
 数据每天都在变，断言内容会让测试天天红。
 
-OpenSpec（变更管理，见 `openspec/changes/github-pulse-dashboard/`）：
+OpenSpec（变更管理与规格，`openspec/specs/` 是已归档的能力规格，`openspec/changes/<change>/` 是进行中的变更）：
 
 ```bash
-openspec validate github-pulse-dashboard --strict
-openspec archive github-pulse-dashboard   # 归档前必须通过 tsc / test / build
+openspec validate <change> --strict
+openspec archive <change> --yes   # 归档前必须通过 tsc / test / build
 ```
 
 ## 数据流（理解代码的关键路径）
@@ -59,9 +60,10 @@ GitHub Search API ──────────────► src/lib/github/s
                           src/lib/rankings/service.ts ◄───────┘
                           ├─ 合并候选池 → getSnapshotHistory → computeDelta
                           ├─ matchesFilters → 交给 build-ranking（纯函数）
-                          └─ 写 repos / snapshots / ranks（快照时）
+                          ├─ 带 date 时改走 getHistoricalDashboardData（读 ranks + snapshots）
+                          └─ 写 repos / snapshots / ranks（快照时，随后补全缺失元数据）
                                                               │
-                    src/app/api/{rankings,repos,history,snapshot}
+                    src/app/api/{rankings,repos,history,snapshot,snapshot-dates,health}
                                                               │
              src/components/dashboard/DashboardView.tsx（客户端 URL 状态机）
                                                               │
@@ -83,6 +85,17 @@ GitHub Search API ──────────────► src/lib/github/s
 `all` 窗口没有增量概念，恒为 `insufficient`，按当前 star 排序。
 
 `rankDelta`（排名升降）来自 `ranks` 表的上一周期同日期记录，正数表示排名上升；只有连续多日跑快照后才会出现非空值；**筛选（language/topic/keyword）生效时恒为 `null`**——筛选后 items 下标与未筛选的全局 `ranks` 表口径不可比，不能强行计算。
+
+### 历史快照视图（`/api/rankings?date=YYYY-MM-DD`）
+
+带 `date` 时走 `getHistoricalDashboardData`，与实时查询共享 `matchesFilters` / `buildRanking`，但数据来源完全不同：
+
+- 名次与 star/fork/issue 全部来自 `getRankedSnapshotForDate(window, date)`——`ranks r JOIN snapshots s ON s.full_name = r.full_name AND s.date = r.date`，按当日 `rank` 升序。**不要用 `repos` 表的当前值**，否则历史榜单会显示今天的数字。
+- 描述/语言/topics/createdAt 仍取 `repos` 表**当前值**（接受时间错配：为历史元数据单独建表会让存储成倍增长）。
+- 只有一天的数据点 ⇒ `delta` 恒 `null`、`deltaSource` 恒 `insufficient`、`rankDelta` 恒 `null`；`sortRanked` 会自动退回 star 降序 + fullName 升序，不需要额外排序。
+- 响应带 `historical: true` 与 `snapshotDate`；实时路径显式返回 `historical: false`、`snapshotDate: null`（两个字段在 `DashboardData` 里都是**必填**）。
+- 日期校验（`normaliseSnapshotDate`）：形状 `YYYY-MM-DD`、真实日历日（`2026-02-31` 用「解析后回写比对」识别）、不晚于今天（UTC）→ 否则 400；日期合法但无快照 → `SnapshotDateNotFoundError` → 404。前端遇到 404 会 toast 提示并自动移除 `date` 回到实时，**不能停在错误态**。
+- 边缘缓存 TTL：历史 300 秒（`HISTORY_EDGE_TTL_SECONDS`），实时 30 秒；缓存键天然含 `date`。历史响应里 `sources.trending/search` 被刻意置为 `true`（前端用它判断上游故障），判断数据量要看 `sources.snapshots`。
 
 ### 缓存与限流
 
@@ -106,12 +119,18 @@ GitHub Search API ──────────────► src/lib/github/s
 
 同一天重复写入是幂等的（upsert / 唯一键）。`upsertRepos(repos, { partial })`：仅在 Trending 命中、未被 Search 合并的仓库用 `partial:true` 写入——`created_at/pushed_at/license` 用 `COALESCE(excluded.x, repos.x)` 不覆盖已有真实值，`topics/issues` 仅在新值非空/非零时覆盖，避免 Trending 的占位值（`createdAt:null` 等）冲掉之前由 Search 详情页回填的真实元数据；stars/forks/language/description 任何模式下都直接覆盖为最新值。`POST /api/snapshot` 的进程内防重入是按 window 隔离的 `Map<TimeWindow, Promise>`，不同窗口互不阻塞/复用。批量读用 `getSnapshotHistories(fullNames, days)` 与 `getRanksAt(window, date)` 一次取回整组数据——Workers 里每次查询都是到 D1 的真实往返，`getSnapshotHistory`/`getRankAt` 的单仓库版本只留给详情页用。
 
-## API 契约
+### 快照写入鉴权与元数据补全
 
-- `GET /api/rankings?window=&dimension=&language=&topic=&keyword=&limit=` → `DashboardResult`（`DashboardData` + `total/limit/windowLabel/deltaSource/deltaSources`），定义在 `src/lib/rankings/service.ts`。非法 `window`/`dimension` → 400 并回显合法值；`limit` 收敛到 [1,50]，默认 20；筛选为 AND、大小写不敏感。`DashboardData.degraded`（必填 `boolean`）为 `true` 表示 Trending 与 Search 两条上游**全部**失败（含缓存也救不回）——此时 `updatedAt` 为空字符串，前端必须渲染错误态而不是伪装成「实时空数据」；只要有一条上游成功就是 `false`，与 `stale`（是否在用过期缓存）是两个独立维度。
+- `/api/snapshot` 是唯一会消耗上游配额**并写库**的入口，因此除跨站校验外还有共享令牌：`isSnapshotAuthorized(headers)` 接受 `Authorization: Bearer <token>` 或 `x-snapshot-token`（Bearer 优先），逐字符 XOR 累积做常量时间比较，返回值只有 reason、**绝不回显令牌**。`SNAPSHOT_TOKEN` 未配置时返回 `ok + missing-config` 并只 warn 一次——这是本地开发路径，生产必须配置（`wrangler secret put SNAPSHOT_TOKEN`）；`worker.ts` 的 Cron 与 `scripts/snapshot.ts` 都只在环境里有该变量时才附加头。
+- **页面上的「快照」按钮在配置令牌后必然 401**（浏览器不可能持有密钥）。前端据此把按钮锁死并提示「数据由每日定时任务自动更新」，同时跳过惰性自动快照；这是刻意取舍，不是 bug。
+- 每次快照写库**之后**调用 `enrichMissingMetadata(pool.repos, 60)`：只挑 `createdAt`/`pushedAt` 缺失的仓库，去重、串行 `fetchRepoDetail` + `upsertRepos`，单条失败只计数并 warn，绝不抛出。顺序不能反——补全放到写快照之前，慢请求会把写入时点拖过 UTC 日界，`date` 就会落到错误的一天。
+
+## API 契约
+- `GET /api/rankings?window=&dimension=&language=&topic=&keyword=&limit=&date=` → `DashboardResult`（`DashboardData` + `total/limit/windowLabel/deltaSource/deltaSources`），定义在 `src/lib/rankings/service.ts`。非法 `window`/`dimension`/`date` → 400 并回显合法值；`date` 合法但无快照 → 404 `{error:'该日期没有快照', date}`；`limit` 收敛到 [1,50]，默认 20；筛选为 AND、大小写不敏感。`DashboardData.degraded`（必填 `boolean`）为 `true` 表示 Trending 与 Search 两条上游**全部**失败（含缓存也救不回）——此时 `updatedAt` 为空字符串，前端必须渲染错误态而不是伪装成「实时空数据」；只要有一条上游成功就是 `false`，与 `stale`（是否在用过期缓存）是两个独立维度。
+- `GET /api/snapshot-dates` → `{ dates: string[] }`（降序、最多 90 个，来自 `ranks` 表里存在名次的日期；空库返回 `[]`）；读取失败 → 500 `{error, detail}`。前端据此决定是否渲染历史入口。
 - `GET /api/repos/[...slug]`（slug = `owner/name`）→ `{ fullName, repo, window, history, delta, deltaSource }`，未收录返回 404。
 - `GET /api/history?fullName=&days=` → `{ fullName, days, points }`，无快照返回空数组。
-- `POST /api/snapshot?window=&prune=` → 仅 POST；`window` 可放查询串或 JSON 体，**查询串优先**；`prune=1` 顺带清理过期缓存（Cron 用）。跨站请求（`Origin` 与 `Host` 不一致）→ 403 `{error}`；两条上游全部失败 → 503 `{ok:false, error, sources}`；其余失败 → 500 `{error, detail}`；成功 → 200 `{ok:true, window, date, repos, snapshots, sources}`。响应体形状因状态码而异，消费方必须先判状态码再读字段（`SnapshotResponse` 类型全部字段可选）。
+- `POST /api/snapshot?window=&prune=` → 仅 POST；`window` 可放查询串或 JSON 体，**查询串优先**；`prune=1` 顺带清理过期缓存（Cron 用）。校验顺序固定为 **跨站 403 → 鉴权 401 → 参数 400 → 采集**：跨站请求（`Origin` 与 `Host` 不一致）→ 403 `{error}`；`SNAPSHOT_TOKEN` 已配置而请求不带正确令牌 → 401 `{error:'未授权：缺少或错误的快照令牌'}`；两条上游全部失败 → 503 `{ok:false, error, sources}`；其余失败 → 500 `{error, detail}`；成功 → 200 `{ok:true, window, date, repos, snapshots, sources, enriched}`（`enriched = {attempted, succeeded, failed}` 是快照后的元数据补全统计，**失败不影响快照成功语义**）。响应体形状因状态码而异，消费方必须先判状态码再读字段（`SnapshotResponse` 类型全部字段可选）。
 - `GET /api/health` → 200 `{ok:true, checkedAt, db:{repos, snapshots, ranks, cacheLive, cacheExpired, lastSnapshotDate}}`；D1 不可读 → 503 `{ok:false, error, detail}`。只读、无缓存，可直接接 Uptime 探针。
 
 `GET /api/rankings` 生产环境套了一层边缘缓存（`src/lib/edge-cache.ts`，默认 30 秒，响应头 `x-edge-cache: HIT|MISS`）。注意 Cloudflare Workers 直接返回的 Response **不会**只凭 `Cache-Control` 进入站点缓存，必须显式调用 `caches.default`——这层封装就是干这个的；本地 Node 运行时没有 `caches` 全局，该层自动退化为直通。
@@ -120,7 +139,8 @@ GitHub Search API ──────────────► src/lib/github/s
 
 ## 前端结构
 
-- `src/app/page.tsx` 是服务端壳，只负责 `<Suspense>` + 字体/metadata；`src/components/dashboard/DashboardView.tsx` 是唯一的客户端状态机，持有 `window/dimension/language/topic/keyword` 并**全部同步到 URL search params**（刷新、复制链接可复现状态）。
+- `src/app/page.tsx` 是服务端壳，只负责 `<Suspense>` + 字体/metadata；`src/components/dashboard/DashboardView.tsx` 是唯一的客户端状态机，持有 `window/dimension/language/topic/keyword/date` 并**全部同步到 URL search params**（刷新、复制链接可复现状态）。
+- 历史视图：`date` 是 URL 状态的一部分（`parseDateParam` 三层校验：形状 / 真实日历日 / 不晚于今天，任一层不过就当未指定）。`availableDates` 来自 `/api/snapshot-dates`（失败静默、空数组则不渲染入口），首次榜单成功后再补拉一次，避免惰性快照刚写入的新日期要等刷新。历史态下：工具栏状态区换成「历史快照 · 日期 + 返回实时」、快照按钮禁用、自动快照 effect 提前 return、`showRankDelta` 关闭（否则 null 会渲染成「新上榜」）、条形图强制 `metric='stars'`、六维雷达卡隐藏（六维全含增量，历史全 0 会畸形）、KPI 增量显示「—」。
 - 图表组件在 `src/components/charts/`，**纯展示**：只通过 props 接收数据，不 fetch、不读全局状态；空数据渲染空态（`ChartEmpty`），不画零值图形。数据转换纯函数在 `transforms.ts`，有单测。
 - `Chart.tsx` 统一封装 ECharts 按需引入、明暗主题 token、`ResizeObserver` 与 `dispose()`；新增图表类型时在这里补充按需 import，不要整体引入 `echarts`。
 - 详情抽屉 `RepoDrawer.tsx` 自行请求 `/api/repos/...` 绘制 `TrendAreaChart`；打开/关闭不得丢失筛选与滚动位置。
@@ -139,7 +159,7 @@ GitHub Search API ──────────────► src/lib/github/s
 要点：
 
 - **`scheduled` 必须走 `openNextWorker.fetch(...)`，不能用全局 `fetch`**：D1 绑定与 `getCloudflareContext()` 依赖 OpenNext 建立的 AsyncLocalStorage 上下文；`global_fetch_strictly_public` 也禁止 Worker 回环请求自己的公网域名。Cron 串行跑 daily/weekly/monthly，单窗口失败只记日志。
-- 生产密钥用 `wrangler secret put GITHUB_TOKEN`（模板 `init.js` 会把字符串绑定写进 `process.env`，所以 `client.ts` 里读 `process.env.GITHUB_TOKEN` 可正常工作）。**Cloudflare 共享出口 IP 极易打满匿名 60 次/小时配额，线上必须配 token。**
+- 生产密钥用 `wrangler secret put GITHUB_TOKEN`（模板 `init.js` 会把字符串绑定写进 `process.env`，所以 `client.ts` 里读 `process.env.GITHUB_TOKEN` 可正常工作）。**Cloudflare 共享出口 IP 极易打满匿名 60 次/小时配额，线上必须配 token。** 另需 `wrangler secret put SNAPSHOT_TOKEN`，否则任何知道 URL 的人都能触发配额消耗与写库。
 - 进程内缓存（`memory` Map）与快照防重入 `snapshotInFlight` 是 per-isolate 的，跨实例靠 D1 的 `http_cache` 表兜底；这不是 bug，不要试图用全局变量修。
 - 首次部署顺序：`wrangler login` → `wrangler d1 create github-pulse` → 把返回的 `database_id` 填进 `wrangler.jsonc` → `npm run deploy`。表结构不用手动初始化（首次请求自举）。
 - 本地验证 Cron：`npx wrangler dev --test-scheduled`，然后 `curl "http://127.0.0.1:8787/cdn-cgi/handler/scheduled?cron=17+2+*+*+*"`。
@@ -149,7 +169,7 @@ GitHub Search API ──────────────► src/lib/github/s
 - **所有代码注释与 JSDoc 使用简体中文**，注释解释「为什么」而非复述代码；导出的组件/函数必须有文档注释。用户可见文案中文，标识符英文。
 - 无新依赖偏好：图标为内联 SVG，样式只用 Tailwind 4 的 `@theme` token（`src/app/globals.css`），不引入 UI 库。
 - 根目录 `AGENTS.md` 由 `next dev`/`next build` 自动生成并会重写，不要手改或删除。
-- 修改数据口径或 API 契约时，同步更新 `openspec/changes/github-pulse-dashboard/specs/`、`README.md` 与对应单测；`service.test.ts` 用 `vi.hoisted` mock 掉了 db 与两个上游模块，新增逻辑要保持零真实网络请求。
+- 修改数据口径或 API 契约时，同步更新 `openspec/specs/`（或进行中的 `openspec/changes/<change>/specs/`）、`README.md` 与对应单测；`service.test.ts` 用 `vi.hoisted` mock 掉了 db 与两个上游模块，新增逻辑要保持零真实网络请求。
 
 ## 开发环境陷阱（踩过，务必记住）
 

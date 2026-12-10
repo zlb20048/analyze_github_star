@@ -1,7 +1,18 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { RepoRecord } from '../types';
 import { setDbDriver } from './driver';
-import { getDbStats, getRepo, pruneHttpCache, readHttpCache, upsertRepos, writeHttpCache } from './index';
+import {
+  getDbStats,
+  getRankedSnapshotForDate,
+  getRanksDates,
+  getRepo,
+  getRepos,
+  pruneHttpCache,
+  readHttpCache,
+  recordSnapshots,
+  upsertRepos,
+  writeHttpCache,
+} from './index';
 import { createSqliteDriver } from './sqlite-driver';
 
 /**
@@ -160,5 +171,72 @@ describe('http_cache 维护', () => {
     expect(stats.cacheLive).toBeGreaterThan(0);
     expect(stats.cacheExpired).toBeGreaterThan(0);
     expect(stats.lastSnapshotDate).toBeNull();
+  });
+});
+
+describe('历史快照读取', () => {
+  it('空库时 getRanksDates 返回空数组', async () => {
+    expect(await getRanksDates()).toEqual([]);
+  });
+
+  it('getRankedSnapshotForDate 只取指定窗口/日期，按名次升序并映射为 camelCase', async () => {
+    await upsertRepos([
+      makeFullRepo({ fullName: 'hist/alpha', owner: 'hist', name: 'alpha' }),
+      makeFullRepo({ fullName: 'hist/beta', owner: 'hist', name: 'beta' }),
+    ]);
+    // 目标数据：weekly + 2026-03-01
+    await recordSnapshots('2026-03-01', 'weekly', [
+      { fullName: 'hist/alpha', stars: 200, forks: 30, issues: 40, rank: 1 },
+      { fullName: 'hist/beta', stars: 100, forks: 20, issues: 10, rank: 2 },
+    ]);
+    // 干扰数据：其他窗口、其他日期，不能混入结果
+    await recordSnapshots('2026-03-01', 'daily', [
+      { fullName: 'hist/daily-only', stars: 999, forks: 9, issues: 9, rank: 1 },
+    ]);
+    await recordSnapshots('2026-03-02', 'weekly', [
+      { fullName: 'hist/next-day', stars: 888, forks: 8, issues: 8, rank: 1 },
+    ]);
+
+    const rows = await getRankedSnapshotForDate('weekly', '2026-03-01');
+
+    expect(rows).toEqual([
+      { fullName: 'hist/alpha', rank: 1, stars: 200, forks: 30, issues: 40 },
+      { fullName: 'hist/beta', rank: 2, stars: 100, forks: 20, issues: 10 },
+    ]);
+  });
+
+  it('getRanksDates 去重后按日期降序返回，并遵守 limit', async () => {
+    // 前置用例已写入 2026-03-01（weekly + daily）与 2026-03-02（weekly）
+    expect(await getRanksDates()).toEqual(['2026-03-02', '2026-03-01']);
+    expect(await getRanksDates(1)).toEqual(['2026-03-02']);
+    expect(await getRanksDates(0)).toEqual([]);
+    expect(await getRanksDates(-5)).toEqual([]);
+  });
+
+  it('getRepos 批量读取、去重并解析 topics JSON；未知仓库不出现', async () => {
+    await upsertRepos([
+      makeFullRepo({
+        fullName: 'batch/one',
+        owner: 'batch',
+        name: 'one',
+        topics: ['alpha', 'beta'],
+      }),
+      makeFullRepo({
+        fullName: 'batch/two',
+        owner: 'batch',
+        name: 'two',
+        topics: [],
+      }),
+    ]);
+
+    const repos = await getRepos(['batch/one', 'batch/two', 'batch/one', '']);
+
+    expect(repos).toHaveLength(2);
+    const one = repos.find((repo) => repo.fullName === 'batch/one');
+    expect(one?.topics).toEqual(['alpha', 'beta']);
+    expect(one?.owner).toBe('batch');
+    expect(one?.url).toBe('https://github.com/batch/one');
+    expect(await getRepos(['batch/missing'])).toEqual([]);
+    expect(await getRepos([])).toEqual([]);
   });
 });

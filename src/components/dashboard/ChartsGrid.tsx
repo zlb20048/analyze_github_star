@@ -119,6 +119,12 @@ export interface ChartsGridProps {
   trendPoints: SnapshotPoint[];
   trendRepoName: string | null;
   onOpenDetail: (fullName: string) => void;
+  /**
+   * 是否处于历史快照视图。
+   * 历史快照没有窗口增量，若条形图仍用 delta 口径会整块空白，
+   * 与表格里有数据的事实矛盾；因此历史视图强制改用 Star 总数口径。
+   */
+  historical?: boolean;
 }
 
 /**
@@ -129,57 +135,86 @@ export interface ChartsGridProps {
  * 两列后每张卡片约 700px，图表可以给到 400px 高度，轴标签与图例都能用
  * 12–13px，信息密度下降但可读性明显提升——仪表盘是「看」而不是「塞」。
  */
-export function ChartsGrid({ data, trendPoints, trendRepoName, onOpenDetail }: ChartsGridProps) {
+export function ChartsGrid({
+  data,
+  trendPoints,
+  trendRepoName,
+  onOpenDetail,
+  historical = false,
+}: ChartsGridProps) {
   // 新星仓库维度的排名字段是总 star，且这批仓库大多没有增量记录；
   // 若仍画增量，就会出现「表格 20 行、图上却说暂无数据」的矛盾（用户反馈过）。
-  const barMetric = data.dimension === 'new-repos' ? 'stars' : 'delta';
+  // 历史快照同理：delta 全为 null，只能退回 Star 总数口径。
+  const barMetric: 'stars' | 'delta' =
+    historical || data.dimension === 'new-repos' ? 'stars' : 'delta';
   const topDelta = data.items.slice(0, 20);
   const topForTrend = data.items.slice(0, 6);
 
   return (
-    <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-      <ChartCard
-        title={barMetric === 'stars' ? 'Star 总数 Top 20' : 'Star 增量 Top 20'}
-        hint={barMetric === 'stars' ? '新星仓库内按 Star' : data.window === 'all' ? '累计' : '窗口内'}
-      >
-        <MetricBarChart repos={topDelta} metric={barMetric} limit={20} height={480} />
-        <QuickRepoList repos={topDelta.slice(0, 8)} onOpenDetail={onOpenDetail} />
-      </ChartCard>
-
-      <ChartCard title="语言分布">
-        <LanguageDonutChart stats={data.languages} height={480} />
-      </ChartCard>
-
-      <ChartCard title="Star 区间分布">
-        <StarHistogramChart repos={data.items} height={420} />
-      </ChartCard>
-
-      <ChartCard title="仓库年龄 vs Star">
-        <AgeScatterChart repos={data.items} height={420} />
-      </ChartCard>
-
-      <ChartCard
-        title="历史趋势"
-        hint={trendRepoName ?? undefined}
-      >
-        <TrendAreaChart points={trendPoints} height={360} />
-        {/* 快捷列表始终展示：点击可跳转到该仓库详情查看其完整历史，
-            而不是就地替换本卡片的曲线（避免引入额外的联动状态） */}
-        <QuickRepoList repos={topForTrend} onOpenDetail={onOpenDetail} />
-      </ChartCard>
-
-      <ChartCard title="六维对比">
-        <CompareRadarChart
-          primary={data.items[0] ?? null}
-          secondary={data.items[1] ?? null}
-          height={360}
-        />
-        <p className="mt-2 text-xs leading-relaxed text-faint">
-          展示当前榜单前两名的综合对比：{formatInt(data.items[0]?.stars ?? 0)} vs{' '}
-          {formatInt(data.items[1]?.stars ?? 0)} star · 增量{' '}
-          {formatDelta(data.items[0]?.delta ?? 0)} vs {formatDelta(data.items[1]?.delta ?? 0)}
+    <div className="space-y-3">
+      {/* 历史视图的图表口径说明：用户看到「没有增量」时需要知道这是数据边界而不是故障 */}
+      {historical ? (
+        <p className="glass-card rounded-xl px-5 py-3 text-[13px] leading-relaxed text-muted">
+          历史快照不含增量数据，条形图按 Star 总数展示；趋势与分布类图表仍基于当日快照。
         </p>
-      </ChartCard>
+      ) : null}
+
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        <ChartCard
+          title={barMetric === 'stars' ? 'Star 总数 Top 20' : 'Star 增量 Top 20'}
+          hint={
+            historical
+              ? '历史快照'
+              : barMetric === 'stars'
+                ? '新星仓库内按 Star'
+                : data.window === 'all'
+                  ? '累计'
+                  : '窗口内'
+          }
+        >
+          <MetricBarChart repos={topDelta} metric={barMetric} limit={20} height={480} />
+          <QuickRepoList repos={topDelta.slice(0, 8)} onOpenDetail={onOpenDetail} />
+        </ChartCard>
+
+        <ChartCard title="语言分布">
+          <LanguageDonutChart stats={data.languages} height={480} />
+        </ChartCard>
+
+        <ChartCard title="Star 区间分布">
+          <StarHistogramChart repos={data.items} height={420} />
+        </ChartCard>
+
+        <ChartCard title="仓库年龄 vs Star">
+          <AgeScatterChart repos={data.items} height={420} />
+        </ChartCard>
+
+        <ChartCard title="历史趋势" hint={trendRepoName ?? undefined}>
+          <TrendAreaChart points={trendPoints} height={360} />
+          {/* 快捷列表始终展示：点击可跳转到该仓库详情查看其完整历史，
+              而不是就地替换本卡片的曲线（避免引入额外的联动状态） */}
+          <QuickRepoList repos={topForTrend} onOpenDetail={onOpenDetail} />
+        </ChartCard>
+
+        {/*
+          六维对比里「窗口增量」是其中一维：历史快照的 delta 全为 null，
+          归一化后该维恒为 0，两个仓库看起来都「没有增长」，属于会误导人的空态。
+          与其展示一张失真的图，不如在历史视图下隐藏它，保留其余仍可信的图表。
+        */}
+        {historical ? null : (
+          <ChartCard title="六维对比">
+            <CompareRadarChart
+              primary={data.items[0] ?? null}
+              secondary={data.items[1] ?? null}
+              height={360}
+            />
+            <p className="mt-2 text-xs leading-relaxed text-faint">
+              展示当前榜单前两名的综合对比：{formatInt(data.items[0]?.stars ?? 0)} vs{' '}
+              {formatInt(data.items[1]?.stars ?? 0)} star · 增量{' '}
+              {formatDelta(data.items[0]?.delta ?? 0)} vs {formatDelta(data.items[1]?.delta ?? 0)}
+            </p>
+          </ChartCard>
+        )}
+      </div>
     </div>
   );
 }

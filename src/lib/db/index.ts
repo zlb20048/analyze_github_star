@@ -307,6 +307,92 @@ export async function getRanksAt(window: string, date: string): Promise<Map<stri
   return new Map(rows.map((row) => [row.full_name, row.rank]));
 }
 
+/**
+ * 读取某个窗口在某天已落库的完整名次与当日快照值。
+ *
+ * 历史榜单只需要 `ranks` 与 `snapshots` 两个表：前者记录名次，后者记录当天真实的
+ * star/fork/issue。两表用 `(full_name, date)` 对齐，避免拿到同仓库其他日期的数值。
+ * 排序在 SQL 里完成，保证调用方拿到的就是当天的名次顺序。
+ *
+ * D1 驱动的 `all<T>()` 返回 snake_case 列名，因此这里显式映射成 camelCase，
+ * 不让数据库列名泄漏到领域层。
+ */
+export async function getRankedSnapshotForDate(
+  window: string,
+  date: string,
+): Promise<Array<{ fullName: string; rank: number; stars: number; forks: number; issues: number }>> {
+  const database = await ensureSchema();
+  const rows = await database.all<{
+    full_name: string;
+    rank: number;
+    stars: number;
+    forks: number;
+    issues: number;
+  }>(
+    `SELECT r.full_name AS full_name, r.rank AS rank,
+            s.stars AS stars, s.forks AS forks, s.issues AS issues
+     FROM ranks r
+     JOIN snapshots s ON s.full_name = r.full_name AND s.date = r.date
+     WHERE r.date = ? AND r.window = ?
+     ORDER BY r.rank ASC`,
+    [date, window],
+  );
+  return rows.map((row) => ({
+    fullName: row.full_name,
+    rank: row.rank,
+    stars: row.stars,
+    forks: row.forks,
+    issues: row.issues,
+  }));
+}
+
+/**
+ * 读取存在榜单记录（`ranks`）的日期，按降序返回，最多 limitDays 个。
+ *
+ * 以 `ranks` 而不是 `snapshots` 为准：前端选日期是为了查榜单，
+ * 只有至少写过一条名次的日期才保证「选了能查到」，避免出现空结果。
+ * 空库返回空数组而不是报错，界面据此隐藏历史入口。
+ *
+ * @param limitDays 最多返回的日期数；负数或非整数会被收敛为 0
+ */
+export async function getRanksDates(limitDays = 90): Promise<string[]> {
+  const database = await ensureSchema();
+  const limit = Number.isFinite(limitDays) ? Math.max(0, Math.trunc(limitDays)) : 0;
+  const rows = await database.all<{ date: string }>(
+    'SELECT DISTINCT date FROM ranks ORDER BY date DESC LIMIT ?',
+    [limit],
+  );
+  return rows.map((row) => row.date);
+}
+
+/**
+ * 批量读取仓库基础信息。
+ *
+ * 历史榜单只存了名次与当日数值，描述/语言/topics 等元数据需要回 `repos` 表补齐。
+ * 这里复用 `chunkValues` 分批查询：D1 单条语句有绑定参数上限，
+ * 一次传入上百个 full_name 会越界；分批后查询次数从 O(N) 降到 O(N / 90)。
+ *
+ * @returns 与输入顺序无关的仓库记录数组；不存在的仓库不会出现在结果中
+ */
+export async function getRepos(fullNames: string[]): Promise<RepoRecord[]> {
+  const result: RepoRecord[] = [];
+  const unique = Array.from(new Set(fullNames.filter((name) => name.length > 0)));
+  if (unique.length === 0) return result;
+
+  const database = await ensureSchema();
+  for (const chunk of chunkValues(unique)) {
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = await database.all<RepoRow>(
+      `SELECT full_name, owner, name, description, language, stars, forks, issues,
+              created_at, pushed_at, license, topics
+       FROM repos WHERE full_name IN (${placeholders})`,
+      chunk,
+    );
+    for (const row of rows) result.push(mapRepoRow(row));
+  }
+  return result;
+}
+
 /** 读取缓存的原始 JSON；过期与否由调用方判断 */
 export async function readHttpCache(
   key: string,

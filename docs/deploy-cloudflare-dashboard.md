@@ -71,15 +71,24 @@ git push
 
 构建时 Cloudflare 会执行 `npm ci`（读取已提交的 `package-lock.json`）再执行上面的构建命令。`@opennextjs/cloudflare` 与 `wrangler` 都在 `devDependencies` 里，所以**不要**在构建环境里设置 `NODE_ENV=production`，否则它们不会被安装，构建报 "command not found"。
 
-## 步骤 4：添加 GitHub Token（强烈建议）
+## 步骤 4：添加 GitHub Token 与快照令牌（强烈建议 / 线上必填）
 
 Worker 页面 → **Settings（设置）→ Variables and Secrets（变量和密钥）→ Add（添加）**
 
 | 名称 | 类型 | 值 |
 | --- | --- | --- |
 | `GITHUB_TOKEN` | **Secret**（加密） | 一个 GitHub Personal Access Token（无需任何 scope，公开数据只读即可） |
+| `SNAPSHOT_TOKEN` | **Secret**（加密） | 自己生成的一串随机字符（例如 `openssl rand -hex 24`）。不配置的话，任何人只要知道地址就能 `POST /api/snapshot` 消耗配额并写库 |
 
-为什么要加：Cloudflare 的出口 IP 是大量用户共享的，匿名调用 GitHub API 的配额只有 60 次/小时，线上极可能被别人吃满，表现为页面频繁降级（`degraded` / 空榜单）。配上 token 后是 5000 次/小时。
+`SNAPSHOT_TOKEN` 的作用：`/api/snapshot` 是唯一会抓上游并写库的入口，配置令牌后 Cron（`worker.ts`）会自动带上 `Authorization: Bearer`，手工触发则用：
+
+```bash
+curl -X POST "https://<你的域名>/api/snapshot?window=weekly" -H "Authorization: Bearer $SNAPSHOT_TOKEN"
+```
+
+注意：页面右上角的「快照」按钮在配置令牌后会收到 401 —— 浏览器不可能持有密钥，这是设计取舍；页面会自动禁用该按钮并提示「由每日定时任务自动更新」。
+
+为什么要加 GITHUB_TOKEN：Cloudflare 的出口 IP 是大量用户共享的，匿名调用 GitHub API 的配额只有 60 次/小时，线上极可能被别人吃满，表现为页面频繁降级（`degraded` / 空榜单）。配上 token 后是 5000 次/小时。
 
 > 分工原则：**密钥只在面板里加**（加密存储、不会写进仓库）；非密钥变量（如 `NEXTJS_ENV`）写在 `wrangler.jsonc` 的 `vars` 里，因为面板里手动加的普通变量会在下次部署时被配置文件覆盖。
 
@@ -114,6 +123,7 @@ Worker 页面 → **Triggers（触发器）→ Cron Triggers**，应能看到 `1
 | 构建报 `Could not resolve "./.open-next/worker.js"` | Build command 没跑，或写成了 `npm run build`。必须是 `npx opennextjs-cloudflare build` |
 | 部署后接口 500，日志有 `未找到 D1 绑定 DB` | `wrangler.jsonc` 的 `database_id` 还是占位 UUID，或 `binding` 被改成别的名字（代码里固定读 `env.DB`） |
 | 部署后接口 500，日志有 `D1_ERROR` / `no such table` | 极少数情况下首次请求自举失败（例如一次性并发建表）；再刷新一次即可。仍失败则查日志里的 SQL 报错 |
+| 手动 `POST /api/snapshot` 返回 401 | 已配置 `SNAPSHOT_TOKEN` 但请求没带令牌；用 `Authorization: Bearer $SNAPSHOT_TOKEN` 重试 |
 | 页面能用但一直降级、`degraded: true` | 没配 `GITHUB_TOKEN`，共享出口 IP 把匿名配额用完了；或 GitHub 侧限流（403/429） |
 | `stale: true` 一直出现 | 上游长时间不可用，接口在用过期缓存兜底；先确认 token 与网络 |
 | Cron 到点没跑 | Triggers 页面看有没有 `17 2 * * *`；Cron 日志在 Worker → Logs（需开启 observability，`wrangler.jsonc` 已开启） |

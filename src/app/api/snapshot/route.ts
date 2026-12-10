@@ -1,7 +1,12 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { pruneHttpCache } from '@/lib/db';
-import { SnapshotUnavailableError, fetchAndPersistSnapshot, isSameOriginRequest } from '@/lib/rankings/service';
+import {
+  SnapshotUnavailableError,
+  fetchAndPersistSnapshot,
+  isSameOriginRequest,
+  isSnapshotAuthorized,
+} from '@/lib/rankings/service';
 
 /** 使用 Node 运行时：service 走 nodejs_compat（D1 绑定、node:async_hooks 等） */
 export const runtime = 'nodejs';
@@ -12,6 +17,14 @@ export const dynamic = 'force-dynamic';
 const bodySchema = z.object({
   window: z.enum(['daily', 'weekly', 'monthly', 'all']).optional(),
 });
+
+/**
+ * 是否已经提示过「未配置 SNAPSHOT_TOKEN」。
+ *
+ * 本地开发每次 Cron 都会打一条警告会淹没日志；用一个模块级布尔保证进程生命周期内
+ * 只提示一次。生产环境配置令牌后该分支不会触发。
+ */
+let warnedMissingSnapshotToken = false;
 
 /**
  * POST /api/snapshot
@@ -29,6 +42,23 @@ export async function POST(request: Request): Promise<NextResponse> {
   // 不引入 CSRF token，因为没有 Origin 的调用方（curl、cron、服务端脚本）天然放行即可。
   if (!isSameOriginRequest(request.headers)) {
     return NextResponse.json({ error: '跨站请求被拒绝' }, { status: 403 });
+  }
+
+  // 鉴权必须紧跟在同源校验之后、任何采集/写库之前：未授权的请求不应触发上游配额消耗，
+  // 也不能产生任何副作用。日志只打印 reason，绝不回显令牌。
+  const auth = isSnapshotAuthorized(request.headers);
+  if (!auth.ok) {
+    console.warn(`[api/snapshot] 快照写入鉴权失败：${auth.reason}`);
+    return NextResponse.json(
+      { error: '未授权：缺少或错误的快照令牌' },
+      { status: 401 },
+    );
+  }
+  if (auth.reason === 'missing-config' && !warnedMissingSnapshotToken) {
+    warnedMissingSnapshotToken = true;
+    console.warn(
+      '[api/snapshot] 快照写入未配置 SNAPSHOT_TOKEN，当前放行（仅适用于本地开发）',
+    );
   }
 
   // 允许空请求体：命令行或健康检查可能不带 body

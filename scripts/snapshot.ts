@@ -75,14 +75,20 @@ interface SnapshotResponse {
 /**
  * 请求一个窗口的快照。
  *
- * 失败时抛出带上下文的错误：路由可能返回 403（跨站保护）、400（参数非法）、
- * 500（内部异常）或 503（两条上游全挂，响应体里带 sources），
+ * 失败时抛出带上下文的错误：路由可能返回 401（令牌缺失/错误）、403（跨站保护）、
+ * 400（参数非法）、500（内部异常）或 503（两条上游全挂，响应体里带 sources），
  * 这些都原样透出来，方便排查是配额、网络还是代码问题。
  */
 async function shootSnapshot(baseUrl: string, window: TimeWindow): Promise<SnapshotResponse> {
+  // 与 worker.ts 保持一致：配置了 SNAPSHOT_TOKEN 才附加鉴权头，
+  // 未配置时脚本行为与旧版本完全相同（服务端有开发环境放行路径）。
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (process.env.SNAPSHOT_TOKEN) {
+    headers.authorization = `Bearer ${process.env.SNAPSHOT_TOKEN}`;
+  }
   const response = await fetch(`${baseUrl}/api/snapshot?window=${window}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers,
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
 

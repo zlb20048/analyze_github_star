@@ -34,6 +34,30 @@ function parseDimensionParam(value: string | null): RankingDimension {
     : 'star-delta';
 }
 
+/** 历史快照日期的轻量格式：只接受 `YYYY-MM-DD` */
+const SNAPSHOT_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * 解析 URL 中的历史日期。
+ *
+ * 这里做「轻量校验」而不是直接透传：非法值一旦发给后端就是 400，
+ * 用户会看到一个本可以避免的错误页。校验包含三层——
+ * 1. 形状必须是 `YYYY-MM-DD`；
+ * 2. 必须是日历上真实存在的日期（`Date.parse` 会把 2026-02-31 进位到 3 月，
+ *    用回写比对即可识别）；
+ * 3. 不能是未来日期（后端对未来日期返回 400，且未来不可能有快照）。
+ * 任一层不通过都当作「未指定」，页面回到实时视图。
+ */
+function parseDateParam(value: string | null): string | null {
+  if (!value || !SNAPSHOT_DATE_PATTERN.test(value)) return null;
+  const timestamp = Date.parse(`${value}T00:00:00Z`);
+  if (Number.isNaN(timestamp)) return null;
+  if (new Date(timestamp).toISOString().slice(0, 10) !== value) return null;
+  // ISO 日期字符串的字典序与时间先后一致，可直接比较
+  if (value > new Date().toISOString().slice(0, 10)) return null;
+  return value;
+}
+
 /**
  * 从接口返回的语言聚合中提取真实语言。
  * 排除聚合层用于兜底的「其他」伪语言：它不是任何仓库的真实 language 值，
@@ -78,6 +102,8 @@ export function DashboardView() {
 
   const timeWindow = parseWindowParam(searchParams.get('window'));
   const dimension = parseDimensionParam(searchParams.get('dimension'));
+  /** 历史快照日期；非法/未来日期已在上游解析时归零为 null */
+  const date = parseDateParam(searchParams.get('date'));
   const filters: FilterState = {
     language: searchParams.get('language') ?? '',
     topic: searchParams.get('topic') ?? '',
@@ -139,6 +165,22 @@ export function DashboardView() {
   );
 
   // ---------------------------------------------------------------------
+  // Toast
+  // ---------------------------------------------------------------------
+  // 定义在数据请求之前：404「该日期没有快照」需要在请求的 catch 里
+  // 直接提示用户并清理 URL，若把 Toast 声明在其后，effect 闭包会引用到
+  // 尚未初始化的绑定（TDZ），也很难参与依赖数组。
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const toastIdRef = useRef(0);
+  const pushToast = useCallback((tone: ToastMessage['tone'], text: string) => {
+    const id = ++toastIdRef.current;
+    setToasts((prev) => [...prev, { id, tone, text }]);
+  }, []);
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  // ---------------------------------------------------------------------
   // 榜单数据请求
   // ---------------------------------------------------------------------
   const [data, setData] = useState<RankingsResponse | null>(null);
@@ -149,6 +191,71 @@ export function DashboardView() {
   /** 每次手动点刷新就自增一次，作为 effect 依赖强制重新请求（而不改变任何筛选条件） */
   const [reloadToken, setReloadToken] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
+
+  /**
+   * 快照写入是否已被服务端的令牌保护拒绝（401）。
+   *
+   * 生产环境配置 `SNAPSHOT_TOKEN` 后，浏览器发起的同源请求不可能携带该密钥，
+   * 页面按钮必然被拒。此时不应把「未授权：缺少或错误的快照令牌」这种开发者文案
+   * 抛给普通用户，也不能让用户反复点击一个注定失败的按钮：
+   * 记住这次结果，禁用按钮并解释「由每日定时任务自动采集」。
+   *
+   * 声明位置必须在自动快照 effect 之前——该 effect 的依赖数组在渲染期求值，
+   * 若状态声明在其后，会触发 const 的 TDZ 错误。
+   */
+  const [snapshotBlocked, setSnapshotBlocked] = useState(false);
+
+  /**
+   * 是否处于历史快照视图。
+   *
+   * 两个来源取「或」而不是只信接口字段：
+   * - URL 已带合法 `date` 时，用户意图已经很明确，新响应到达前也要立即
+   *   禁用快照、显示历史徽标（按钮/提示不能等一次网络往返才变化）；
+   * - 后端 `historical` 为 true 时同样成立（后端字段优先体现在「历史日期
+   *   以 snapshotDate 为准」）。
+   */
+  const isHistorical = Boolean(date || data?.historical);
+  /** 展示用的历史日期：优先采用服务端回显的快照日期 */
+  const historicalDate = data?.snapshotDate ?? date;
+
+  /**
+   * 可选的快照日期列表（降序，最多 90 个，由 `/api/snapshot-dates` 提供）。
+   * 接口失败时静默保留空数组——历史入口是增强功能，不能因为拿不到日期
+   * 就让主榜单进入错误态或弹 toast 打扰用户。
+   */
+  const [availableDates, setAvailableDates] = useState<string[]>([]);
+  const loadSnapshotDates = useCallback(async (signal: AbortSignal) => {
+    try {
+      const res = await fetch('/api/snapshot-dates', { signal });
+      if (!res.ok) return;
+      const body = (await res.json()) as { dates?: unknown };
+      if (signal.aborted) return;
+      const dates = Array.isArray(body?.dates)
+        ? body.dates.filter((item): item is string => typeof item === 'string')
+        : [];
+      setAvailableDates(dates);
+    } catch {
+      // 静默失败：保持空列表，历史入口整体不渲染
+    }
+  }, []);
+
+  // 挂载即请求一次，让深链（URL 已带 date）也能立即显示当前可选范围
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadSnapshotDates(controller.signal);
+    return () => controller.abort();
+  }, [loadSnapshotDates]);
+
+  // 首次榜单成功后再补一次：页面挂载时的惰性快照可能刚刚写入今天的快照，
+  // 若只在挂载时取列表，新日期要等下次刷新才出现。只补一次，避免每次请求都打。
+  const datesRefreshedAfterSuccess = useRef(false);
+  useEffect(() => {
+    if (status !== 'success' || datesRefreshedAfterSuccess.current) return;
+    datesRefreshedAfterSuccess.current = true;
+    const controller = new AbortController();
+    void loadSnapshotDates(controller.signal);
+    return () => controller.abort();
+  }, [status, loadSnapshotDates]);
 
   /**
    * 语言下拉候选目录（不受 language 筛选影响，P2-10）。
@@ -166,11 +273,12 @@ export function DashboardView() {
       new URLSearchParams({
         window: timeWindow,
         dimension,
+        ...(date ? { date } : {}),
         ...(filters.language ? { language: filters.language } : {}),
         ...(filters.topic ? { topic: filters.topic } : {}),
         ...(filters.keyword ? { keyword: filters.keyword } : {}),
       }).toString(),
-    [timeWindow, dimension, filters.language, filters.topic, filters.keyword],
+    [timeWindow, dimension, date, filters.language, filters.topic, filters.keyword],
   );
 
   useEffect(() => {
@@ -182,8 +290,16 @@ export function DashboardView() {
 
     fetch(`/api/rankings?${queryKey}`, { signal: controller.signal })
       .then(async (res) => {
-        const body = await res.json();
-        if (!res.ok) throw new Error(body?.error ?? `请求失败（${res.status}）`);
+        const body = await res.json().catch(() => null);
+        if (!res.ok) {
+          // 把 HTTP 状态附在错误上：404 需要区分「该日期没有快照」并自动退回实时，
+          // 而普通 5xx 必须留在错误态里让用户重试，两者处理方式不同。
+          const error = new Error(body?.error ?? `请求失败（${res.status}）`) as Error & {
+            status?: number;
+          };
+          error.status = res.status;
+          throw error;
+        }
         return body as RankingsResponse;
       })
       .then((body) => {
@@ -194,6 +310,19 @@ export function DashboardView() {
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
+        // 契约：所选日期没有快照时返回 404 + { error: '该日期没有快照' }。
+        // 这不是服务故障，而是「该日期不可选」：提示用户并自动移除 date 回到实时，
+        // 不能把页面停在错误态——用户会误以为整个仪表盘挂了，且没有明显出口。
+        const status = (error as { status?: number } | null)?.status;
+        if (
+          status === 404 &&
+          error instanceof Error &&
+          error.message.includes('该日期没有快照')
+        ) {
+          pushToast('error', `${error.message}，已切回实时视图`);
+          updateParams({ date: undefined });
+          return;
+        }
         setStatus('error');
         setErrorMessage(error instanceof Error ? error.message : '未知错误');
       })
@@ -266,6 +395,14 @@ export function DashboardView() {
   // ---------------------------------------------------------------------
   const autoSnapshotTriggered = useRef(false);
   useEffect(() => {
+    // 历史视图下不允许写快照：快照记录的是「此刻」的上游数据，
+    // 与用户正在查看的历史日期无关，写入只会污染当天的实时快照。
+    // 必须在改动 autoSnapshotTriggered 之前 return，否则之后切回实时
+    // 时会被误判为「本次挂载已经触发过」而不再补快照。
+    if (isHistorical) return;
+    // 已知服务端启用了快照令牌时同样跳过：浏览器不可能携带密钥，
+    // 每次挂载都发一次注定 401 的请求没有意义（数据由定时任务补）。
+    if (snapshotBlocked) return;
     if (status !== 'success' || !data || autoSnapshotTriggered.current) return;
     autoSnapshotTriggered.current = true;
 
@@ -297,26 +434,15 @@ export function DashboardView() {
       .catch(() => {
         // 静默失败：惰性快照是锦上添花的后台任务，不打扰用户，下次挂载会再试一次
       });
-  }, [status, data]);
-
-  // ---------------------------------------------------------------------
-  // Toast
-  // ---------------------------------------------------------------------
-  const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const toastIdRef = useRef(0);
-  const pushToast = useCallback((tone: ToastMessage['tone'], text: string) => {
-    const id = ++toastIdRef.current;
-    setToasts((prev) => [...prev, { id, tone, text }]);
-  }, []);
-  const dismissToast = useCallback((id: number) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
-  }, []);
+  }, [status, data, isHistorical, snapshotBlocked]);
 
   // ---------------------------------------------------------------------
   // 手动快照
   // ---------------------------------------------------------------------
   const [snapshotting, setSnapshotting] = useState(false);
   const handleSnapshot = useCallback(async () => {
+    // 按钮在历史视图已被禁用，这里再做一次防御：避免将来有人绕过 UI 直接调用
+    if (isHistorical || snapshotBlocked) return;
     setSnapshotting(true);
     try {
       const res = await fetch('/api/snapshot', {
@@ -325,14 +451,30 @@ export function DashboardView() {
         body: JSON.stringify({ window: timeWindow }),
       });
       const body = (await res.json().catch(() => null)) as SnapshotResponse | null;
-      // 503 + {ok:false} 等失败响应必须同时看 HTTP 状态与业务标记；
-      // 只有真正成功才提示完成并刷新榜单。
+      // 401 是「服务端启用了快照令牌」的稳定状态，不是偶发故障：
+      // 直接把按钮锁死并用用户能懂的话说明后续数据来源，避免反复失败。
+      if (res.status === 401) {
+        setSnapshotBlocked(true);
+        pushToast(
+          'info',
+          '快照写入已启用令牌保护，页面按钮不可用；数据会由每日定时任务自动更新',
+        );
+        return;
+      }
+      // 503 + {ok:false} 等失败响应必须同时看 HTTP 状态
+      // 与业务标记；只有真正成功才提示完成并刷新榜单。
       if (!res.ok || body?.ok !== true) {
         throw new Error(body?.error ?? `快照失败（${res.status}）`);
       }
+      // 元数据补全只是附属步骤，失败数为 0 时不必打扰用户；有尝试才附带展示
+      const enriched = body.enriched;
+      const enrichmentText =
+        enriched && enriched.attempted > 0
+          ? `，补全元数据 ${enriched.succeeded}/${enriched.attempted}`
+          : '';
       pushToast(
         'success',
-        `快照完成：写入 ${body.repos ?? 0} 个仓库、${body.snapshots ?? 0} 条记录`,
+        `快照完成：写入 ${body.repos ?? 0} 个仓库、${body.snapshots ?? 0} 条记录${enrichmentText}`,
       );
       setReloadToken((t) => t + 1);
     } catch (error) {
@@ -340,7 +482,7 @@ export function DashboardView() {
     } finally {
       setSnapshotting(false);
     }
-  }, [timeWindow, pushToast]);
+  }, [timeWindow, pushToast, isHistorical, snapshotBlocked]);
 
   // ---------------------------------------------------------------------
   // 详情抽屉
@@ -466,7 +608,9 @@ export function DashboardView() {
     [updateParams],
   );
 
-  const showRankDelta = dimension === 'star-delta' && timeWindow !== 'all';
+  // 历史快照契约里 rankDelta 恒为 null；表格的 null 语义是「新上榜」，
+  // 在历史视图会误报，因此直接隐藏该列。
+  const showRankDelta = !isHistorical && dimension === 'star-delta' && timeWindow !== 'all';
 
   /**
    * 「全部时间」+ 「新星仓库」是一对没有意义的组合：
@@ -515,8 +659,10 @@ export function DashboardView() {
   /** 上游整体不可用：用于切换为空态还是错误态，以及工具栏徽标（degraded 契约） */
   const upstreamUnavailable = data ? isUpstreamUnavailable(data) : false;
 
+  // 历史视图不提示覆盖度：覆盖度描述的是「实时榜单能算出多少精确增量」，
+  // 而历史快照本来就没有增量（契约里 delta 恒为 null），提示只会制造困惑。
   const coverageInsufficient =
-    !!data && timeWindow !== 'all' && data.coverageDays < WINDOWS[timeWindow].days;
+    !isHistorical && !!data && timeWindow !== 'all' && data.coverageDays < WINDOWS[timeWindow].days;
 
   return (
     <div className="mx-auto flex max-w-[1440px] flex-col gap-5 px-4 py-5 sm:px-6 sm:py-6">
@@ -532,14 +678,43 @@ export function DashboardView() {
         onDimensionChange={handleDimensionChange}
         onRefresh={() => setReloadToken((t) => t + 1)}
         onSnapshot={handleSnapshot}
+        availableDates={availableDates}
+        historicalDate={isHistorical ? historicalDate : null}
+        onSelectDate={(next) => updateParams({ date: next ?? undefined })}
+        snapshotDisabled={isHistorical || snapshotBlocked}
+        snapshotDisabledHint={
+          snapshotBlocked
+            ? '快照写入已启用令牌保护，数据由每日定时任务自动更新'
+            : undefined
+        }
       />
 
-      {coverageInsufficient && data ? (
+      {isHistorical ? (
+        // 历史视图的顶部提示条：优先级高于 coverage 提示，两者互斥。
+        // 这里不展示「数据可能已过期」，因为历史快照本来就是过去的定点数据。
+        <div className="glass-card flex flex-wrap items-center gap-x-2.5 gap-y-2 rounded-xl border-accent/30 px-5 py-3.5 text-[13px] leading-relaxed text-muted">
+          <HistoryIcon className="size-4 shrink-0 text-accent" />
+          <p className="flex-1">
+            <span className="font-medium text-ink">历史快照 · {historicalDate}</span>
+            <span className="ml-1.5">
+              展示该日快照的榜单与仓库规模，增量数据不参与计算；「快照」与自动快照已停用。
+            </span>
+          </p>
+          <button
+            type="button"
+            onClick={() => updateParams({ date: undefined })}
+            className="focus-ring rounded-lg border border-line px-2.5 py-1 font-medium text-muted transition hover:border-line-strong hover:text-ink"
+          >
+            返回实时
+          </button>
+        </div>
+      ) : coverageInsufficient && data ? (
         <div className="glass-card flex items-start gap-2.5 rounded-xl px-5 py-3.5 text-[13px] leading-relaxed text-muted">
           <HistoryIcon className="mt-0.5 size-4 shrink-0 text-accent-2" />
           <p>
-            历史数据积累中（已覆盖 {data.coverageDays} 天），增量暂以 Trending 官方数据为准；
-            快照积累满 {WINDOWS[timeWindow].days} 天后将自动切换为精确的快照差值。
+            历史数据积累中（快照覆盖 {data.coverageDays} 天，该窗口精确增量需{' '}
+            {WINDOWS[timeWindow].days} 天），增量暂以 Trending 官方数据为准；
+            覆盖达到 {WINDOWS[timeWindow].days} 天后将自动切换为精确的快照差值。
           </p>
         </div>
       ) : null}
@@ -577,6 +752,7 @@ export function DashboardView() {
             coverageDays={data.coverageDays}
             loading={false}
             window={timeWindow}
+            historical={isHistorical}
           />
 
           <FilterBar
@@ -615,6 +791,7 @@ export function DashboardView() {
                 trendPoints={trendPoints}
                 trendRepoName={topRepoFullName}
                 onOpenDetail={openDetail}
+                historical={isHistorical}
               />
 
               <section className="space-y-2.5">

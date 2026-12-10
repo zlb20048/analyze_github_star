@@ -1,7 +1,9 @@
 import {
   getEarliestSnapshotDate,
+  getRankedSnapshotForDate,
   getRanksAt,
   getRepo,
+  getRepos,
   getSnapshotHistories,
   getSnapshotHistory,
   recordSnapshots,
@@ -80,6 +82,21 @@ export class SnapshotUnavailableError extends Error {
   }
 }
 
+/**
+ * 请求的历史日期没有任何快照数据。
+ * API 层据此返回 404（日期合法但从未采集），与「参数非法」（400）区分开。
+ */
+export class SnapshotDateNotFoundError extends Error {
+  /** 请求的 UTC 日期，便于 API 层在响应体中回显 */
+  readonly date: string;
+
+  constructor(date: string) {
+    super(`日期 ${date} 没有快照`);
+    this.name = 'SnapshotDateNotFoundError';
+    this.date = date;
+  }
+}
+
 /** 仪表盘查询参数；字段均为可选，未提供时使用默认值 */
 export interface DashboardParams {
   window?: TimeWindow;
@@ -127,6 +144,18 @@ export interface SnapshotResult {
   snapshots: number;
   /** 上游数据源是否成功，便于命令行输出诊断信息 */
   sources: { trending: boolean; search: boolean };
+  /** 快照后元数据补全的统计；补全失败不影响本次快照的成功语义 */
+  enriched: EnrichmentResult;
+}
+
+/** 快照后元数据补全的统计结果 */
+export interface EnrichmentResult {
+  /** 实际发起补全请求的仓库数（已按上限截断） */
+  attempted: number;
+  /** 成功拉取详情并回写 repos 的仓库数 */
+  succeeded: number;
+  /** 补全失败的仓库数（404、限流、超时等），只记录不抛出 */
+  failed: number;
 }
 
 /** 候选池：仓库列表、Trending 增量索引与上游状态 */
@@ -405,11 +434,157 @@ export async function getDashboardData(params: DashboardParams = {}): Promise<Da
     // 此时榜单是空的、updatedAt 也是空字符串，前端应展示错误与重试，而不是「实时但没数据」。
     degraded: !pool.trendingOk && !pool.searchOk,
     coverageDays: await computeCoverageDays(),
+    // 实时路径明确声明不是历史视图，前端无需猜测字段缺失的含义
+    historical: false,
+    snapshotDate: null,
     sources: {
       trending: pool.trendingOk,
       search: pool.searchOk,
       snapshots: snapshotPoints,
     },
+    limit,
+    windowLabel: WINDOWS[window].label,
+  };
+}
+
+/**
+ * 校验历史日期：必须是 `YYYY-MM-DD`、真实存在的日历日期，且不晚于今天（UTC）。
+ *
+ * 之所以在 service 层校验而不只依赖 route：命令行、测试与未来的调用方都可能
+ * 直接调用 service；把规则收在这里可以保证所有入口口径一致。
+ * 用「解析后再格式化回字符串」的方式识别 2026-02-31 这类会被 Date 自动进位的日期。
+ */
+function normaliseSnapshotDate(value: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    throw new InvalidQueryError(`非法 date "${value}"，格式必须为 YYYY-MM-DD`);
+  }
+  const parsed = Date.parse(`${value}T00:00:00Z`);
+  if (!Number.isFinite(parsed) || new Date(parsed).toISOString().slice(0, 10) !== value) {
+    throw new InvalidQueryError(`非法 date "${value}"，不是真实存在的日历日期（格式 YYYY-MM-DD）`);
+  }
+  if (value > todayUtc()) {
+    throw new InvalidQueryError(`非法 date "${value}"，不能晚于今天（UTC，格式 YYYY-MM-DD）`);
+  }
+  return value;
+}
+
+/** 历史模式下仓库元数据缺失时，用当日快照值构造最小可用记录 */
+function buildMinimalRepo(row: {
+  fullName: string;
+  stars: number;
+  forks: number;
+  issues: number;
+}): RepoRecord {
+  const [owner, name] = row.fullName.split('/');
+  // fullName 正常形如 owner/name；极端脏数据下退回整串，避免产生 undefined 字段
+  const ownerName = owner || row.fullName;
+  return {
+    fullName: row.fullName,
+    owner: ownerName,
+    name: name || row.fullName,
+    description: null,
+    language: null,
+    stars: row.stars,
+    forks: row.forks,
+    issues: row.issues,
+    createdAt: null,
+    pushedAt: null,
+    license: null,
+    topics: [],
+    url: `https://github.com/${row.fullName}`,
+    avatarUrl: `https://github.com/${ownerName}.png`,
+  };
+}
+
+/**
+ * 历史快照榜单：返回某个 UTC 自然日已落库的名次与当日 star/fork/issue。
+ *
+ * 与实时查询的关键差异：
+ * - star/fork/issue 与名次全部取自当天快照，而不是上游此刻的值；
+ * - 只有一天的数据点，无法计算任何窗口增量，因此 delta 恒为 null、
+ *   deltaSource 恒为 insufficient；
+ * - 维度/筛选/limit 仍然复用 buildRanking 与 matchesFilters，保证聚合/totals 口径
+ *   与实时查询一致，不会出现两套规则各自演化。
+ *
+ * 排序口径：历史模式下所有 delta 都是 null，`sortRanked` 会自然退回到「star 降序，
+ * 并列按 fullName 升序」——这正是 spec 要求的「star-delta 维度按当日 star 降序」，
+ * 因此这里不需要再显式排一次。
+ *
+ * 元数据（description/language/topics/createdAt）来自 `repos` 表的**当前值**，
+ * 这是已接受的时间错配：为历史元数据单独建表会让存储成倍增长，而语言/topics 极少变化。
+ *
+ * @throws InvalidQueryError 日期格式非法、不是真实日期或晚于今天
+ * @throws SnapshotDateNotFoundError 该日期没有任何已落库的快照
+ */
+export async function getHistoricalDashboardData(
+  params: DashboardParams & { date: string },
+): Promise<DashboardResult> {
+  const window = normaliseWindow(params.window);
+  const dimension = normaliseDimension(params.dimension);
+  const limit = normaliseLimit(params.limit);
+  const date = normaliseSnapshotDate(params.date);
+  const filters = {
+    language: cleanFilter(params.language),
+    topic: cleanFilter(params.topic),
+    keyword: cleanFilter(params.keyword),
+  };
+
+  const rows = await getRankedSnapshotForDate(window, date);
+  if (rows.length === 0) {
+    throw new SnapshotDateNotFoundError(date);
+  }
+
+  // 历史榜单只存名次与数值，展示所需的元数据从 repos 表批量补齐
+  const repoMap = new Map(
+    (await getRepos(rows.map((row) => row.fullName))).map((repo) => [repo.fullName, repo]),
+  );
+
+  const ranked: RankedRepo[] = rows.map((row) => {
+    const meta = repoMap.get(row.fullName);
+    // 元数据以当前 repos 表为准，但 star/fork/issue 必须覆盖成当日快照值，
+    // 否则历史榜单会显示今天的数值。
+    const base: RepoRecord = meta
+      ? { ...meta, stars: row.stars, forks: row.forks, issues: row.issues }
+      : buildMinimalRepo(row);
+    return {
+      ...base,
+      delta: null,
+      deltaSource: 'insufficient',
+      trendRank: null,
+      rankDelta: null,
+    };
+  });
+
+  const filtered = ranked.filter((repo) => matchesFilters(repo, filters));
+  const hasAnyFilter = Boolean(filters.language || filters.topic || filters.keyword);
+
+  // previousRanks 固定为 null：历史视图不提供不同日期之间的名次变化，
+  // rankDelta 已在上面统一置 null。
+  const ranking = buildRanking({
+    window,
+    dimension,
+    limit,
+    filtered,
+    hasAnyFilter,
+    previousRanks: null,
+  });
+
+  return {
+    window,
+    dimension,
+    ...ranking,
+    // 历史快照不会有更细的抓取时间，用日期零点表达「这是某天的数据」
+    updatedAt: `${date}T00:00:00.000Z`,
+    // 历史数据来自本地快照，没有「上游缓存过期」的概念
+    stale: false,
+    degraded: false,
+    coverageDays: await computeCoverageDays(),
+    historical: true,
+    snapshotDate: date,
+    // 历史查询的「来源」是本地快照。trending/search 置 true 是刻意的取舍：
+    // 前端的 degraded/上游不可用判断只认这两个布尔值，若置 false 会把
+    // 「历史视图」误判成「上游故障」。真正表达数据量的是 snapshots 字段。
+    sources: { trending: true, search: true, snapshots: rows.length },
     limit,
     windowLabel: WINDOWS[window].label,
   };
@@ -423,6 +598,64 @@ export async function getDashboardData(params: DashboardParams = {}): Promise<Da
 function needsDetailEnrichment(repo: RepoRecord | null): boolean {
   if (!repo) return true;
   return repo.createdAt === null || repo.pushedAt === null;
+}
+
+/**
+ * 快照后批量补全缺失的仓库元数据。
+ *
+ * 背景：Trending 页面不提供 createdAt/pushedAt/license/topics，这类仓库入库后
+ * 图表（年龄散点、语言/主题聚合）长期残缺；此前的补全只在用户点开详情时触发，
+ * 没人点的仓库永远补不上。这里在每日快照后主动补一次，让数据完整度随时间收敛。
+ *
+ * 实现约束：
+ * - 只挑缺少 createdAt 或 pushedAt 的仓库，已有完整元数据的绝不请求上游；
+ * - 串行调用 `fetchRepoDetail`：它内部已有并发上限、超时与 30 分钟缓存，
+ *   串行只是让调用点更简单，不会突破既有的保护边界；
+ * - 单条失败（RepoNotFoundError、限流、超时等）只计入 failed 并打印警告，
+ *   绝不向上抛——补全属于数据质量优化，不能把已经写好的快照标成失败。
+ *
+ * @param repos 本次参与快照的仓库集合（调用方传入完整候选池，而不是只传 Trending）
+ * @param limit 单次补全的仓库数上限，默认 60；超出的留到下一次快照
+ */
+export async function enrichMissingMetadata(
+  repos: RepoRecord[],
+  limit = 60,
+): Promise<EnrichmentResult> {
+  const result: EnrichmentResult = { attempted: 0, succeeded: 0, failed: 0 };
+  const max = Number.isFinite(limit) ? Math.max(0, Math.trunc(limit)) : 0;
+  if (max === 0) return result;
+
+  // 按 fullName 去重：候选池理论上已按 fullName 合并，但调用方不保证，
+  // 重复请求同一条仓库只会浪费上游配额。
+  const seen = new Set<string>();
+  const candidates: string[] = [];
+  for (const repo of repos) {
+    if (candidates.length >= max) break;
+    if (!needsDetailEnrichment(repo)) continue;
+    if (seen.has(repo.fullName)) continue;
+    seen.add(repo.fullName);
+    candidates.push(repo.fullName);
+  }
+
+  result.attempted = candidates.length;
+  for (const fullName of candidates) {
+    try {
+      const detail = await fetchRepoDetail(fullName);
+      await upsertRepos([detail.value]);
+      result.succeeded += 1;
+    } catch (error) {
+      // 404 说明上游确实没有这个仓库，其余是限流/网络问题；两者都只记录，
+      // 不影响快照结果。日志只打印仓库名与错误，不涉及任何密钥。
+      result.failed += 1;
+      if (error instanceof RepoNotFoundError) {
+        console.warn(`[service] 快照补全：仓库不存在（${fullName}）`);
+      } else {
+        console.warn(`[service] 快照补全失败（${fullName}）：`, error);
+      }
+    }
+  }
+
+  return result;
 }
 
 /**
@@ -553,12 +786,19 @@ async function runSnapshot(window: TimeWindow): Promise<SnapshotResult> {
     })),
   );
 
+  // 顺序不能变：先落库快照数值，再补全元数据。
+  // 补全只改 repos 表的元数据，不影响当天已写入的 star/fork/issue 与名次；
+  // 若放在写快照之前，慢请求会把写入时点拖过 UTC 日界，导致 date 落到错误的一天。
+  // 补全内部已兜住所有异常，不会改变本次快照的成功语义。
+  const enriched = await enrichMissingMetadata(pool.repos);
+
   return {
     window,
     date,
     repos: pool.repos.length,
     snapshots: sorted.length,
     sources: { trending: pool.trendingOk, search: pool.searchOk },
+    enriched,
   };
 }
 
@@ -585,4 +825,65 @@ export function isSameOriginRequest(headers: Headers): boolean {
     // Origin 头格式非法，保守地当作跨站请求处理
     return false;
   }
+}
+
+/** 快照写入鉴权结果；reason 供日志与测试区分放行/拒绝的具体原因 */
+export type SnapshotAuthReason = 'ok' | 'missing-config' | 'missing-token' | 'invalid-token';
+
+/**
+ * 常量时间字符串比较。
+ *
+ * 为什么要自己写：快照令牌是长期共享密钥，普通 `===` 会在首个不同字符处提前返回，
+ * 攻击者理论上可以通过响应时间逐字符试探。这里始终遍历到两个字符串的较大长度，
+ * 用 XOR 累积差异，任何位置不等都会污染最终结果。
+ *
+ * 长度差异通过 `a.length ^ b.length` 一并计入；长度本身会泄漏，但这是常量时间比较
+ * 无法隐藏的信息，也不足以还原令牌内容。
+ */
+function constantTimeEqual(a: string, b: string): boolean {
+  const length = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < length; i += 1) {
+    // charCodeAt 越界返回 NaN，`|| 0` 将其归零，保证短串缺失位参与比较
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+
+/**
+ * 校验快照写入请求携带的共享令牌。
+ *
+ * 支持两种头，且**先看 Authorization**：
+ * - `Authorization: Bearer <token>`（worker/cron 等标准客户端）
+ * - `x-snapshot-token: <token>`（便于手工 curl，不污染 Authorization 语义）
+ *
+ * 未配置 `SNAPSHOT_TOKEN` 时返回 `ok: true + missing-config`：这是本地开发的
+ * 便利路径，由 route 层打印一次警告，生产环境应始终配置该变量。
+ *
+ * 安全约定：返回值只包含 reason，绝不回显令牌；调用方打印日志时也只能用 reason。
+ *
+ * @param headers 请求头；Bearer 前缀大小写不敏感，令牌本身大小写敏感
+ */
+export function isSnapshotAuthorized(headers: Headers): {
+  ok: boolean;
+  reason: SnapshotAuthReason;
+} {
+  const expected = process.env.SNAPSHOT_TOKEN;
+  if (!expected) {
+    return { ok: true, reason: 'missing-config' };
+  }
+
+  const authorization = headers.get('authorization');
+  const headerToken =
+    authorization && /^bearer\s+/i.test(authorization)
+      ? authorization.replace(/^bearer\s+/i, '').trim()
+      : headers.get('x-snapshot-token')?.trim();
+
+  if (!headerToken) {
+    return { ok: false, reason: 'missing-token' };
+  }
+  if (!constantTimeEqual(headerToken, expected)) {
+    return { ok: false, reason: 'invalid-token' };
+  }
+  return { ok: true, reason: 'ok' };
 }

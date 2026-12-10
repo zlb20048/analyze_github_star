@@ -20,6 +20,12 @@ export interface KpiCardsProps {
   loading: boolean;
   /** 当前时间窗口：'all' 窗口不存在「增量」概念，总增量需显示「—」而非 0 */
   window: TimeWindow;
+  /**
+   * 是否处于历史快照视图。
+   * 历史快照只落库了当日排名与总量，没有「窗口增量」的数据来源；
+   * 为 true 时增量卡片必须显示「—」，不能把缺失当成 0 展示成「零增长」。
+   */
+  historical?: boolean;
 }
 
 /**
@@ -27,7 +33,7 @@ export interface KpiCardsProps {
  * 数值来自 service 层已经算好的 `totals`，页面不重新聚合，
  * 保证展示口径与榜单/图表完全一致。
  */
-export function KpiCards({ totals, coverageDays, loading, window }: KpiCardsProps) {
+export function KpiCards({ totals, coverageDays, loading, window, historical = false }: KpiCardsProps) {
   if (loading || !totals) {
     return (
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
@@ -46,20 +52,31 @@ export function KpiCards({ totals, coverageDays, loading, window }: KpiCardsProp
   // 否则用户会误以为「这一批仓库完全没有增长」。
   const isAllWindow = window === 'all';
 
+  // 历史快照没有增量口径：服务端把所有 delta 置为 null，totals.delta 只是
+  // 「null 不加」的结果，若照常渲染会显示 0，误导用户以为该窗口零增长。
+  // 因此历史视图优先于 'all' 窗口判断，直接展示「—」并说明原因。
+  const deltaUnavailable = historical || isAllWindow;
+
   const items: KpiItem[] = [
     { key: 'repos', label: '仓库数', value: formatInt(totals.repos) },
     {
       key: 'delta',
       label: '窗口总增量',
-      value: isAllWindow ? '—' : `${totals.delta > 0 ? '+' : ''}${formatInt(totals.delta)}`,
-      tone: isAllWindow
+      value: deltaUnavailable
+        ? '—'
+        : `${totals.delta > 0 ? '+' : ''}${formatInt(totals.delta)}`,
+      tone: deltaUnavailable
         ? 'default'
         : totals.delta > 0
           ? 'positive'
           : totals.delta < 0
             ? 'negative'
             : 'default',
-      hint: isAllWindow ? '累计口径不计算增量' : undefined,
+      hint: historical
+        ? '历史快照不含增量'
+        : isAllWindow
+          ? '累计口径不计算增量'
+          : undefined,
     },
     { key: 'stars', label: '总 Star', value: formatInt(totals.stars) },
     { key: 'languages', label: '语言数', value: formatInt(totals.languages) },

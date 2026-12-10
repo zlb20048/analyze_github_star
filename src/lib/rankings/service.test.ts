@@ -1,15 +1,19 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RepoNotFoundError } from '../github/search';
 import type { CachedResult, RepoRecord, TrendingEntry } from '../types';
 import { daysAgo } from '../utils';
 import {
   InvalidQueryError,
+  SnapshotDateNotFoundError,
   SnapshotUnavailableError,
+  enrichMissingMetadata,
   fetchAndPersistSnapshot,
   getDashboardData,
+  getHistoricalDashboardData,
   getRepoDetail,
   getRepoHistory,
   isSameOriginRequest,
+  isSnapshotAuthorized,
 } from './service';
 
 /**
@@ -29,6 +33,8 @@ const dbMocks = vi.hoisted(() => ({
   getEarliestSnapshotDate: vi.fn(),
   getRankAt: vi.fn(),
   getRanksAt: vi.fn(),
+  getRankedSnapshotForDate: vi.fn(),
+  getRepos: vi.fn(),
   getRepo: vi.fn(),
   readHttpCache: vi.fn(),
   writeHttpCache: vi.fn(),
@@ -92,6 +98,8 @@ beforeEach(() => {
   dbMocks.getEarliestSnapshotDate.mockReturnValue(null);
   dbMocks.getRankAt.mockReturnValue(null);
   dbMocks.getRanksAt.mockResolvedValue(new Map());
+  dbMocks.getRankedSnapshotForDate.mockResolvedValue([]);
+  dbMocks.getRepos.mockResolvedValue([]);
   dbMocks.getRepo.mockReturnValue(null);
   // 详情补全默认视为「上游查不到」：单个用例需要时自行改为成功返回
   upstreamMocks.fetchRepoDetail.mockRejectedValue(new RepoNotFoundError('test/repo'));
@@ -506,5 +514,279 @@ describe('isSameOriginRequest 同源校验 (P2-12)', () => {
   it('带 Origin 但缺少 host 头时拒绝（异常请求，保守处理）', () => {
     const headers = new Headers({ origin: 'https://example.com' });
     expect(isSameOriginRequest(headers)).toBe(false);
+  });
+});
+
+describe('isSnapshotAuthorized 快照写入鉴权', () => {
+  // 保存/恢复真实环境变量，避免测试污染同进程内的其他用例
+  const originalToken = process.env.SNAPSHOT_TOKEN;
+
+  beforeEach(() => {
+    delete process.env.SNAPSHOT_TOKEN;
+  });
+
+  afterEach(() => {
+    if (originalToken === undefined) {
+      delete process.env.SNAPSHOT_TOKEN;
+    } else {
+      process.env.SNAPSHOT_TOKEN = originalToken;
+    }
+  });
+
+  it('未配置 SNAPSHOT_TOKEN 时放行并返回 missing-config', () => {
+    expect(isSnapshotAuthorized(new Headers())).toEqual({ ok: true, reason: 'missing-config' });
+  });
+
+  it('Authorization: Bearer 携带正确令牌时通过', () => {
+    process.env.SNAPSHOT_TOKEN = 'secret-token';
+    const result = isSnapshotAuthorized(new Headers({ authorization: 'Bearer secret-token' }));
+    expect(result).toEqual({ ok: true, reason: 'ok' });
+  });
+
+  it('x-snapshot-token 携带正确令牌时通过', () => {
+    process.env.SNAPSHOT_TOKEN = 'secret-token';
+    const result = isSnapshotAuthorized(new Headers({ 'x-snapshot-token': 'secret-token' }));
+    expect(result).toEqual({ ok: true, reason: 'ok' });
+  });
+
+  it('配置了令牌但请求未携带时返回 missing-token', () => {
+    process.env.SNAPSHOT_TOKEN = 'secret-token';
+    expect(isSnapshotAuthorized(new Headers())).toEqual({ ok: false, reason: 'missing-token' });
+  });
+
+  it('令牌错误时返回 invalid-token，且结果中不含令牌本身', () => {
+    process.env.SNAPSHOT_TOKEN = 'secret-token';
+    const result = isSnapshotAuthorized(new Headers({ authorization: 'Bearer wrong-token' }));
+    expect(result).toEqual({ ok: false, reason: 'invalid-token' });
+    expect(JSON.stringify(result)).not.toContain('secret-token');
+    expect(JSON.stringify(result)).not.toContain('wrong-token');
+  });
+
+  it('两种头同时存在时优先使用 Authorization', () => {
+    process.env.SNAPSHOT_TOKEN = 'secret-token';
+    // Authorization 错误 + x-snapshot-token 正确 → 仍应拒绝
+    expect(
+      isSnapshotAuthorized(
+        new Headers({ authorization: 'Bearer wrong-token', 'x-snapshot-token': 'secret-token' }),
+      ),
+    ).toEqual({ ok: false, reason: 'invalid-token' });
+    // Authorization 正确 + x-snapshot-token 错误 → 应放行
+    expect(
+      isSnapshotAuthorized(
+        new Headers({ authorization: 'Bearer secret-token', 'x-snapshot-token': 'wrong-token' }),
+      ),
+    ).toEqual({ ok: true, reason: 'ok' });
+  });
+});
+
+describe('enrichMissingMetadata 快照后元数据补全', () => {
+  it('只补全缺少 createdAt/pushedAt 的仓库，并回写详情', async () => {
+    const incomplete = makeRepo({ fullName: 'a/alpha' });
+    const complete = makeRepo({
+      fullName: 'b/beta',
+      createdAt: '2020-01-01T00:00:00Z',
+      pushedAt: '2024-01-01T00:00:00Z',
+    });
+    const detail = makeRepo({
+      fullName: 'a/alpha',
+      description: '补全后的描述',
+      createdAt: '2020-01-01T00:00:00Z',
+      pushedAt: '2024-01-01T00:00:00Z',
+    });
+    upstreamMocks.fetchRepoDetail.mockResolvedValue(cached(detail));
+
+    const result = await enrichMissingMetadata([incomplete, complete]);
+
+    expect(result).toEqual({ attempted: 1, succeeded: 1, failed: 0 });
+    expect(upstreamMocks.fetchRepoDetail).toHaveBeenCalledTimes(1);
+    expect(upstreamMocks.fetchRepoDetail).toHaveBeenCalledWith('a/alpha');
+    expect(dbMocks.upsertRepos).toHaveBeenCalledWith([detail]);
+  });
+
+  it('记录完整时不请求上游，attempted 为 0', async () => {
+    const complete = makeRepo({
+      fullName: 'a/alpha',
+      createdAt: '2020-01-01T00:00:00Z',
+      pushedAt: '2024-01-01T00:00:00Z',
+    });
+
+    const result = await enrichMissingMetadata([complete]);
+
+    expect(result).toEqual({ attempted: 0, succeeded: 0, failed: 0 });
+    expect(upstreamMocks.fetchRepoDetail).not.toHaveBeenCalled();
+    expect(dbMocks.upsertRepos).not.toHaveBeenCalled();
+  });
+
+  it('超出 limit 时只处理前 N 条', async () => {
+    const repos = Array.from({ length: 5 }, (_, index) =>
+      makeRepo({ fullName: `o/repo-${index}` }),
+    );
+    upstreamMocks.fetchRepoDetail.mockImplementation(async (fullName: string) =>
+      cached(makeRepo({ fullName, createdAt: '2020-01-01T00:00:00Z', pushedAt: '2024-01-01T00:00:00Z' })),
+    );
+
+    const result = await enrichMissingMetadata(repos, 2);
+
+    expect(result).toEqual({ attempted: 2, succeeded: 2, failed: 0 });
+    expect(upstreamMocks.fetchRepoDetail.mock.calls.map((call) => call[0])).toEqual([
+      'o/repo-0',
+      'o/repo-1',
+    ]);
+  });
+
+  it('单条失败只计入 failed，不中断其余补全且不向上抛', async () => {
+    const repos = [makeRepo({ fullName: 'a/alpha' }), makeRepo({ fullName: 'b/beta' })];
+    upstreamMocks.fetchRepoDetail
+      .mockRejectedValueOnce(new RepoNotFoundError('a/alpha'))
+      .mockResolvedValueOnce(
+        cached(
+          makeRepo({
+            fullName: 'b/beta',
+            createdAt: '2020-01-01T00:00:00Z',
+            pushedAt: '2024-01-01T00:00:00Z',
+          }),
+        ),
+      );
+
+    const result = await enrichMissingMetadata(repos);
+
+    expect(result).toEqual({ attempted: 2, succeeded: 1, failed: 1 });
+    expect(upstreamMocks.fetchRepoDetail).toHaveBeenCalledTimes(2);
+  });
+
+  it('runSnapshot 在 recordSnapshots 之后补全，补全失败仍返回成功且 enriched 如实计数', async () => {
+    const alpha = makeRepo({ fullName: 'a/alpha' });
+    const beta = makeRepo({ fullName: 'b/beta' });
+    upstreamMocks.fetchTrending.mockResolvedValue(
+      cached([makeTrending(alpha, 10, 2), makeTrending(beta, 90, 1)]),
+    );
+    upstreamMocks.searchRepos.mockResolvedValue(cached([]));
+
+    const result = await fetchAndPersistSnapshot('weekly');
+
+    expect(result.enriched).toEqual({ attempted: 2, succeeded: 0, failed: 2 });
+    expect(dbMocks.recordSnapshots).toHaveBeenCalledTimes(1);
+    // 顺序约束：快照数值必须先落库，补全只影响元数据
+    const recordOrder = dbMocks.recordSnapshots.mock.invocationCallOrder[0];
+    const firstDetailOrder = upstreamMocks.fetchRepoDetail.mock.invocationCallOrder[0];
+    expect(recordOrder).toBeLessThan(firstDetailOrder);
+  });
+});
+
+describe('getHistoricalDashboardData 历史快照榜单', () => {
+  it('返回当日快照值，delta 全为 null，并声明 historical 元信息', async () => {
+    dbMocks.getRankedSnapshotForDate.mockResolvedValue([
+      { fullName: 'b/beta', rank: 1, stars: 900, forks: 9, issues: 2 },
+      { fullName: 'a/alpha', rank: 2, stars: 500, forks: 5, issues: 1 },
+    ]);
+    dbMocks.getRepos.mockResolvedValue([
+      // 故意给与快照不同的 star，验证历史视图必须使用当日快照值
+      makeRepo({ fullName: 'a/alpha', stars: 1, language: 'TypeScript' }),
+      makeRepo({ fullName: 'b/beta', stars: 2, language: 'Go' }),
+    ]);
+
+    const data = await getHistoricalDashboardData({ date: '2026-01-02' });
+
+    expect(data.historical).toBe(true);
+    expect(data.snapshotDate).toBe('2026-01-02');
+    expect(data.updatedAt).toBe('2026-01-02T00:00:00.000Z');
+    expect(data.stale).toBe(false);
+    expect(data.degraded).toBe(false);
+    expect(data.sources).toEqual({ trending: true, search: true, snapshots: 2 });
+    expect(data.items.map((item) => item.fullName)).toEqual(['b/beta', 'a/alpha']);
+    expect(data.items[0].stars).toBe(900);
+    expect(data.items[1].stars).toBe(500);
+    for (const item of data.items) {
+      expect(item.delta).toBeNull();
+      expect(item.deltaSource).toBe('insufficient');
+      expect(item.trendRank).toBeNull();
+      expect(item.rankDelta).toBeNull();
+    }
+  });
+
+  it('语言筛选在历史模式下同样生效', async () => {
+    dbMocks.getRankedSnapshotForDate.mockResolvedValue([
+      { fullName: 'b/beta', rank: 1, stars: 900, forks: 9, issues: 2 },
+      { fullName: 'a/alpha', rank: 2, stars: 500, forks: 5, issues: 1 },
+    ]);
+    dbMocks.getRepos.mockResolvedValue([
+      makeRepo({ fullName: 'a/alpha', language: 'TypeScript' }),
+      makeRepo({ fullName: 'b/beta', language: 'Go' }),
+    ]);
+
+    const data = await getHistoricalDashboardData({ date: '2026-01-02', language: 'go' });
+
+    expect(data.items.map((item) => item.fullName)).toEqual(['b/beta']);
+    expect(data.total).toBe(1);
+  });
+
+  it('star-delta 维度按当日 star 降序，而不是按 ranks 表名次', async () => {
+    // 名次第 1 的仓库当日 star 反而更低，用于证明排序口径是 star 而非 rank
+    dbMocks.getRankedSnapshotForDate.mockResolvedValue([
+      { fullName: 'a/alpha', rank: 1, stars: 100, forks: 1, issues: 0 },
+      { fullName: 'b/beta', rank: 2, stars: 900, forks: 1, issues: 0 },
+    ]);
+    dbMocks.getRepos.mockResolvedValue([
+      makeRepo({ fullName: 'a/alpha' }),
+      makeRepo({ fullName: 'b/beta' }),
+    ]);
+
+    const data = await getHistoricalDashboardData({
+      date: '2026-01-02',
+      dimension: 'star-delta',
+    });
+
+    expect(data.items.map((item) => item.fullName)).toEqual(['b/beta', 'a/alpha']);
+  });
+
+  it('元数据缺失的仓库用当日快照值构造最小记录', async () => {
+    dbMocks.getRankedSnapshotForDate.mockResolvedValue([
+      { fullName: 'ghost/repo', rank: 1, stars: 42, forks: 4, issues: 2 },
+    ]);
+    dbMocks.getRepos.mockResolvedValue([]);
+
+    const data = await getHistoricalDashboardData({ date: '2026-01-02' });
+
+    const [item] = data.items;
+    expect(item.fullName).toBe('ghost/repo');
+    expect(item.owner).toBe('ghost');
+    expect(item.name).toBe('repo');
+    expect(item.description).toBeNull();
+    expect(item.language).toBeNull();
+    expect(item.topics).toEqual([]);
+    expect(item.createdAt).toBeNull();
+    expect(item.url).toBe('https://github.com/ghost/repo');
+    expect(item.avatarUrl).toBe('https://github.com/ghost.png');
+    expect(item.stars).toBe(42);
+  });
+
+  it('非法日期格式、非真实日历日期与未来日期都抛 InvalidQueryError', async () => {
+    for (const date of ['2026/01/02', '2026-02-31', '9999-12-31']) {
+      await expect(getHistoricalDashboardData({ date })).rejects.toBeInstanceOf(
+        InvalidQueryError,
+      );
+    }
+    // 参数非法时不应读取数据库
+    expect(dbMocks.getRankedSnapshotForDate).not.toHaveBeenCalled();
+  });
+
+  it('该日期没有任何快照时抛 SnapshotDateNotFoundError（供 API 层映射 404）', async () => {
+    dbMocks.getRankedSnapshotForDate.mockResolvedValue([]);
+
+    const error = await getHistoricalDashboardData({ date: '2026-01-02' }).catch((e) => e);
+
+    expect(error).toBeInstanceOf(SnapshotDateNotFoundError);
+    expect((error as SnapshotDateNotFoundError).date).toBe('2026-01-02');
+    expect(dbMocks.getRepos).not.toHaveBeenCalled();
+  });
+
+  it('实时路径返回 historical=false 与 snapshotDate=null', async () => {
+    upstreamMocks.fetchTrending.mockResolvedValue(cached([]));
+    upstreamMocks.searchRepos.mockResolvedValue(cached([]));
+
+    const data = await getDashboardData();
+
+    expect(data.historical).toBe(false);
+    expect(data.snapshotDate).toBeNull();
   });
 });

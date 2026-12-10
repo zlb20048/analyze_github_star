@@ -25,6 +25,12 @@ const INTERNAL_ORIGIN = 'https://github-pulse.internal';
 /** 与 Cloudflare Workers 的 ExportedHandler 对齐的最小类型，避免引入 workers-types 依赖 */
 interface WorkerEnv {
   [binding: string]: unknown;
+  /**
+   * 快照写入共享密钥。
+   * 配置后内部 Cron 请求会带上 `Authorization: Bearer <token>`；
+   * 未配置时保持旧行为（服务端只打印一次「未配置」警告），方便本地与预览环境。
+   */
+  SNAPSHOT_TOKEN?: string;
 }
 
 /** Worker 执行上下文（OpenNext 依赖 waitUntil 挂后台任务） */
@@ -59,12 +65,18 @@ export default {
       // 最后一个窗口顺带做一次过期缓存清理：一天一次足够，且复用同一次 Cron 触发
       const isLast = index === CRON_WINDOWS.length - 1;
       try {
+        // 只在配置了共享密钥时才附加鉴权头：本地/预览环境没有该 secret，
+        // 服务端也有「未配置即放行」的开发路径。
+        const headers: Record<string, string> = { 'x-scheduled-at': startedAt };
+        if (env.SNAPSHOT_TOKEN) {
+          headers.authorization = `Bearer ${env.SNAPSHOT_TOKEN}`;
+        }
         const response = await openNextWorker.fetch(
           new Request(
             `${INTERNAL_ORIGIN}/api/snapshot?window=${window}${isLast ? '&prune=1' : ''}`,
             {
               method: 'POST',
-              headers: { 'x-scheduled-at': startedAt },
+              headers,
             },
           ),
           env,

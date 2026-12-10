@@ -1,7 +1,12 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
-import { DEFAULT_EDGE_TTL_SECONDS, withEdgeCache } from '@/lib/edge-cache';
-import { getDashboardData, InvalidQueryError } from '@/lib/rankings/service';
+import { DEFAULT_EDGE_TTL_SECONDS, HISTORY_EDGE_TTL_SECONDS, withEdgeCache } from '@/lib/edge-cache';
+import {
+  SnapshotDateNotFoundError,
+  getDashboardData,
+  getHistoricalDashboardData,
+  InvalidQueryError,
+} from '@/lib/rankings/service';
 import type { DashboardParams } from '@/lib/rankings/service';
 import type { RankingDimension, TimeWindow } from '@/lib/types';
 import { DIMENSIONS, TIME_WINDOWS } from '@/lib/utils';
@@ -55,7 +60,12 @@ function badRequest(message: string): NextResponse {
  * 响应头 `x-edge-cache: HIT|MISS` 可用于确认命中情况。
  */
 export async function GET(request: Request): Promise<Response> {
-  return withEdgeCache(request, DEFAULT_EDGE_TTL_SECONDS, () => computeRankings(request));
+  // 历史查询的缓存键天然包含 date 查询参数，无需额外拼接；
+  // 但 TTL 需要按「是否历史」区分，所以在进入缓存层之前先看一眼 date 是否存在。
+  const { searchParams } = new URL(request.url);
+  const isHistorical = optionalText(searchParams.get('date')) != null;
+  const ttl = isHistorical ? HISTORY_EDGE_TTL_SECONDS : DEFAULT_EDGE_TTL_SECONDS;
+  return withEdgeCache(request, ttl, () => computeRankings(request));
 }
 
 /** 实际生成榜单的逻辑；与缓存层拆开，便于单测直接调用 */
@@ -76,6 +86,8 @@ async function computeRankings(request: Request): Promise<NextResponse> {
   const languageParam = optionalText(searchParams.get('language'));
   const topicParam = optionalText(searchParams.get('topic'));
   const keywordParam = optionalText(searchParams.get('keyword'));
+  // date 的格式/真实性/未来日期校验统一放在 service，route 只负责转发和映射错误码
+  const dateParam = optionalText(searchParams.get('date'));
 
   // 文本参数做长度校验，防止超长输入进入上游查询
   for (const [name, value] of [
@@ -100,9 +112,18 @@ async function computeRankings(request: Request): Promise<NextResponse> {
       keyword: keywordParam,
       limit: parsedLimit.success ? parsedLimit.data : undefined,
     };
-    const data = await getDashboardData(params);
+    const data = dateParam
+      ? await getHistoricalDashboardData({ ...params, date: dateParam })
+      : await getDashboardData(params);
     return NextResponse.json(data);
   } catch (error) {
+    if (error instanceof SnapshotDateNotFoundError) {
+      // 400 与 404 分开：日期合法但从未采集，前端应提示「该日期无快照」而不是「参数错误」
+      return NextResponse.json(
+        { error: '该日期没有快照', date: error.date },
+        { status: 404 },
+      );
+    }
     if (error instanceof InvalidQueryError) {
       return badRequest(error.message);
     }

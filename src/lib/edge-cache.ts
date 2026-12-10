@@ -22,6 +22,14 @@ export interface EdgeCache {
 /** 默认边缘存活时间（秒）：对用户几乎无感，又能吃掉短时间内的重复访问 */
 export const DEFAULT_EDGE_TTL_SECONDS = 30;
 
+/**
+ * 历史榜单的边缘存活时间（秒）。
+ *
+ * 历史快照一旦写入就不会再变化，但 `coverageDays` 依赖「今天」，每天都会变，
+ * 因此仍需要 TTL；5 分钟足以挡住历史视图的反复切换，又不会让覆盖天数长期失真。
+ */
+export const HISTORY_EDGE_TTL_SECONDS = 300;
+
 /** 命中/回源标记头，便于用 curl 确认缓存是否真的生效 */
 export const EDGE_CACHE_HEADER = 'x-edge-cache';
 

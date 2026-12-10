@@ -100,6 +100,10 @@ export interface DashboardData {
   degraded: boolean;
   /** 快照已覆盖的天数，用于提示历史数据是否充足 */
   coverageDays: number;
+  /** 是否为历史快照视图 */
+  historical: boolean;
+  /** 历史快照对应的 UTC 日期；实时查询为 null */
+  snapshotDate: string | null;
   sources: {
     trending: boolean;
     search: boolean;

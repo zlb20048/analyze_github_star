@@ -25,6 +25,17 @@ export type RankingsResponse = DashboardData & {
   deltaSource: DeltaSource;
   /** 各增量来源的条目计数 */
   deltaSources: Record<DeltaSource, number>;
+  /**
+   * 本次响应是否来自历史快照（请求带 `date` 且该日有快照时为 true）。
+   *
+   * 之所以是可选字段：后端的历史查询能力是分批合入的，旧服务端不会返回它；
+   * 前端必须把「字段缺省」当作「实时视图」，不能因为取不到就误判为历史。
+   * 历史视图下所有条目的 `delta` 均为 null、`deltaSource` 为 'insufficient'、
+   * `rankDelta` 为 null（快照只保存当日排名与总量，没有增量语义）。
+   */
+  historical?: boolean;
+  /** 历史视图对应的快照日期（`YYYY-MM-DD`）；实时视图为 null 或缺省 */
+  snapshotDate?: string | null;
 };
 
 /** `GET /api/repos/[...slug]` 的响应体 */
@@ -59,6 +70,12 @@ export interface SnapshotResponse {
   error?: string;
   /** 500 失败时附带的原始异常信息，仅用于排查，不直接展示给用户 */
   detail?: string;
+  /**
+   * 快照成功后的元数据补全统计（可选）。
+   * 后端只把 `createdAt`/`pushedAt` 等缺失字段的补全当作附属步骤，
+   * 失败不影响快照成功语义，因此它只用于 toast 文案，不参与成功判定。
+   */
+  enriched?: { attempted: number; succeeded: number; failed: number };
 }
 
 /** 页面中统一的异步请求状态 */

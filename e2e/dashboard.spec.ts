@@ -122,3 +122,62 @@ test.describe('GitHub Pulse 仪表盘', () => {
     await expect(drawer).toBeHidden();
   });
 });
+
+/**
+ * 历史快照视图。
+ *
+ * 单独一个 describe：本组用例需要根据「本地是否已有快照」自适应跳过，
+ * 若放进上面的 serial 组，一次 skip 会连带跳过组内后续用例，
+ * 互补的那条就永远跑不到。
+ */
+test.describe('历史快照视图', () => {
+  test('选择历史日期后展示快照榜单、禁用增量与快照写入，可返回实时', async ({ page, request }) => {
+    const res = await request.get('/api/snapshot-dates');
+    const body = (await res.json().catch(() => null)) as { dates?: unknown } | null;
+    const dates = Array.isArray(body?.dates)
+      ? body.dates.filter((item): item is string => typeof item === 'string')
+      : [];
+    // 本地 D1 可能还没有任何快照：此时没有历史入口可测，跳过而不是伪造数据
+    test.skip(dates.length === 0, '本地还没有快照，跳过历史视图用例');
+
+    const targetDate = dates[0];
+    await page.goto(`/?window=weekly&date=${targetDate}`);
+
+    // URL 与页面状态都要反映「正在看历史」
+    await expect(page).toHaveURL(new RegExp(`date=${targetDate}`));
+    await expect(page.getByText(/历史快照 · /).first()).toBeVisible({
+      timeout: FIRST_PAINT_TIMEOUT,
+    });
+
+    // 表格有真实行（不是骨架屏，也不是错误页）
+    await expect(page.locator('tbody tr').first()).toBeVisible({ timeout: FIRST_PAINT_TIMEOUT });
+
+    // 历史快照契约里 delta 恒为 null，表格必须渲染成占位符而不是正数增量；
+    // 同时工具栏的「快照」按钮不可用，避免把「此刻」的数据写进历史视图。
+    await expect(page.locator('tbody tr').first()).toContainText('—');
+    await expect(page.getByRole('button', { name: '快照' })).toBeDisabled();
+
+    // 返回实时会移除 URL 上的 date，且历史提示消失
+    await page.getByRole('button', { name: '返回实时' }).first().click();
+    await expect(page).not.toHaveURL(/date=/);
+    await expect(page.getByText(/历史快照 · /)).toHaveCount(0);
+  });
+
+  test('没有可用快照日期时工具栏不渲染历史入口', async ({ page }) => {
+    // 拦截为空数组：本用例专门验证「空列表就不渲染入口」，
+    // 不能依赖当次数据库恰好没有快照（自动快照可能刚写入今天）。
+    await page.route('**/api/snapshot-dates', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ dates: [] }),
+      }),
+    );
+
+    await page.goto('/?window=weekly');
+    await expect(rankingArea(page).first()).toBeVisible({ timeout: FIRST_PAINT_TIMEOUT });
+
+    await expect(page.getByLabel('历史快照')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '返回实时' })).toHaveCount(0);
+  });
+});

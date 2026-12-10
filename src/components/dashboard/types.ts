@@ -36,6 +36,14 @@ export type RankingsResponse = DashboardData & {
   historical?: boolean;
   /** 历史视图对应的快照日期（`YYYY-MM-DD`）；实时视图为 null 或缺省 */
   snapshotDate?: string | null;
+  /**
+   * 本次榜单的候选池是否合并了「每日追踪池」的增量条目。
+   *
+   * 可选是刻意的：旧服务端不会返回该字段，前端不能把缺省当成 true 而凭空提示；
+   * 只有服务端明确标记 true 时，才在增量说明里追加「追踪池最多每天更新一次」，
+   * 避免用户把按天差分的快照增量误认为实时数据。
+   */
+  universeTracked?: boolean;
 };
 
 /** `GET /api/repos/[...slug]` 的响应体 */

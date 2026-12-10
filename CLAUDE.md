@@ -15,8 +15,8 @@ npm run dev          # 开发服务器（默认 3000，可用 -- -p 3939 换端�
 npm run preview      # opennextjs-cloudflare build + wrangler dev（真实 Worker 运行时 + 本地 D1）
 npm run deploy       # 构建并部署到 Cloudflare（需先 wrangler login 并填好 database_id）
 npm run build        # 仅 Next 生产构建（Node 侧检查用，不产出 Worker 包）
-npm test             # vitest 全量（8 个文件 / 151 用例，纯 lib 层，不碰网络）
-npm run test:e2e     # Playwright 冒烟（8 条链路，含历史快照视图；需本地 dev server 或 E2E_BASE_URL）
+npm test             # vitest 全量（10 个文件 / 181 用例，纯 lib 层，不碰网络）
+npm run test:e2e     # Playwright 冒烟（9 条链路，含历史快照视图与追踪池提示；需本地 dev server 或 E2E_BASE_URL）
 npx tsc --noEmit -p .  # 类型检查（提交前必跑）
 npm run snapshot     # 通过 HTTP 触发 /api/snapshot，默认 daily/weekly/monthly
 npm run snapshot -- --window=weekly   # 只跑单个窗口
@@ -56,6 +56,7 @@ openspec archive <change> --yes   # 归档前必须通过 tsc / test / build
 GitHub Trending HTML ──cheerio──► src/lib/github/trending.ts ─┐
                                                               ├─► withCache（内存 + D1 http_cache）
 GitHub Search API ──────────────► src/lib/github/search.ts ───┘
+        └─ 每日追踪池（top 1000）► src/lib/rankings/universe.ts ─► snapshots + delta_ranks
                                                               │
                           src/lib/rankings/service.ts ◄───────┘
                           ├─ 合并候选池 → getSnapshotHistory → computeDelta
@@ -84,6 +85,8 @@ GitHub Search API ──────────────► src/lib/github/s
 
 `all` 窗口没有增量概念，恒为 `insufficient`，按当前 star 排序。
 
+候选池由三条来源合并：**Trending 页**、**窗口内新建的 Search 结果**、**追踪池增量榜**。追踪池由 `src/lib/rankings/universe.ts` 每日刷新——Search 按总 star 取前 1000 仓 upsert 元数据并按当天日期写 `snapshots`，再用「窗口内最早快照 → 今天」的差值算出 daily/weekly/monthly 各前 200 名，写入 `delta_ranks(date, window, full_name, delta, stars)`。请求路径在 `loadRepoPool` 里读**最近一次且不早于昨天**的增量榜，只补候选池里没有的仓库（已有 Trending 条目的实时增量更准，不覆盖），这些条目的 `deltaSource` 为 `snapshot`。增量榜过期就不合并，退回原池子。`all` 窗口不参与合并（该窗口本来就按总 star 排序）。
+
 `rankDelta`（排名升降）来自 `ranks` 表的上一周期同日期记录，正数表示排名上升；只有连续多日跑快照后才会出现非空值；**筛选（language/topic/keyword）生效时恒为 `null`**——筛选后 items 下标与未筛选的全局 `ranks` 表口径不可比，不能强行计算。
 
 ### 历史快照视图（`/api/rankings?date=YYYY-MM-DD`）
@@ -111,6 +114,7 @@ GitHub Search API ──────────────► src/lib/github/s
 | `repos` | `full_name` | 仓库最新元数据（stars/forks/topics/created_at…） |
 | `snapshots` | `(full_name, date)` | 每日 star 快照，增量计算的唯一可信来源 |
 | `ranks` | `(date, window, full_name)` | 每日各窗口的榜单序位，用于 rankDelta |
+| `delta_ranks` | `(date, window, full_name)` | 追踪池按日预计算的全站增量榜（每窗口前 200），请求路径只读这张小表 |
 | `http_cache` | `key` | 上游响应缓存（含过期时间与 stale 回退） |
 
 驱动层是两段式：`src/lib/db/driver.ts` 定义 `DbDriver` 接口（`all/first/run/batch`，**全部异步**）+ 建表 SQL 与 `SCHEMA_STATEMENTS`；`src/lib/db/d1.ts` 是生产唯一实现（每次操作现取 `getCloudflareContext().env.DB`，不缓存绑定，因为 env 是每请求的）；`src/lib/db/sqlite-driver.ts` 只给单测注入（`setDbDriver(createSqliteDriver(':memory:'))`），生产代码不得 import 它。`src/lib/db/index.ts` 里的 SQL 文本保持方言无关（位置参数 `?`），由驱动层适配。
@@ -132,7 +136,7 @@ GitHub Search API ──────────────► src/lib/github/s
 - `GET /api/repos/[...slug]`（slug = `owner/name`）→ `{ fullName, repo, window, history, delta, deltaSource }`，未收录返回 404。
 - `GET /api/history?fullName=&days=` → `{ fullName, days, points }`，无快照返回空数组。
 - `POST /api/snapshot?window=&prune=` → 仅 POST；`window` 可放查询串或 JSON 体，**查询串优先**；`prune=1` 顺带清理过期缓存（Cron 用）。校验顺序固定为 **跨站 403 → 鉴权 401 → 参数 400 → 采集**：跨站请求（`Origin` 与 `Host` 不一致）→ 403 `{error}`；`SNAPSHOT_TOKEN` 已配置而请求不带正确令牌 → 401 `{error:'未授权：缺少或错误的快照令牌'}`；两条上游全部失败 → 503 `{ok:false, error, sources}`；其余失败 → 500 `{error, detail}`；成功 → 200 `{ok:true, window, date, repos, snapshots, sources, enriched}`（`enriched = {attempted, succeeded, failed}` 是快照后的元数据补全统计，**失败不影响快照成功语义**）。响应体形状因状态码而异，消费方必须先判状态码再读字段（`SnapshotResponse` 类型全部字段可选）。
-- `GET /api/health` → 200 `{ok:true, checkedAt, db:{repos, snapshots, ranks, cacheLive, cacheExpired, lastSnapshotDate}}`；D1 不可读 → 503 `{ok:false, error, detail}`。只读、无缓存，可直接接 Uptime 探针。
+- `GET /api/health` → 200 `{ok:true, checkedAt, db:{repos, snapshots, ranks, cacheLive, cacheExpired, lastSnapshotDate, deltaRanks:{latestDate, rows}}}`（`deltaRanks` 反映追踪池预计算是否在正常产出）；D1 不可读 → 503 `{ok:false, error, detail}`。只读、无缓存，可直接接 Uptime 探针。
 
 `GET /api/rankings` 生产环境套了一层边缘缓存（`src/lib/edge-cache.ts`，默认 30 秒，响应头 `x-edge-cache: HIT|MISS`）。注意 Cloudflare Workers 直接返回的 Response **不会**只凭 `Cache-Control` 进入站点缓存，必须显式调用 `caches.default`——这层封装就是干这个的；本地 Node 运行时没有 `caches` 全局，该层自动退化为直通。
 
@@ -181,4 +185,6 @@ GitHub Search API ──────────────► src/lib/github/s
 - **库把函数 `toString()` 内联进 HTML 的写法在 Worker 上会炸**：Worker 产物经 esbuild 的 keepNames 变换后，序列化出的函数体会带上 `__name(fn, "fn")` 调用，浏览器里没有这个 helper，于是 `ReferenceError: __name is not defined`——只在线上出现，本地 dev 完全正常。next-themes 的引导脚本正是这种写法，已由 `src/components/theme/ThemeBootstrap.tsx`（手写纯 JS 字符串）替代，并给 `ThemeProvider` 传 `scriptProps={{ type: 'application/json' }}` 让它那段坏脚本不再执行。新增依赖或升级主题/分析类库后，务必用线上地址跑一遍 `E2E_BASE_URL=... npm run test:e2e`（用例会把 pageerror 当成失败）。
 - 本地 D1 数据在 `.wrangler/state/`（已 gitignore）；删掉该目录即清空本地库，下次访问会自动重建表。
 - 本机出网经系统代理（`HTTP_PROXY` / `NODE_USE_ENV_PROXY=1`），Node 22 undici 的 `EnvHttpProxyAgent` 对 `AbortSignal` 的支持不完整，因此 `src/lib/github/client.ts` 用 `Promise.race` 做了独立硬超时兜底，抓取一律走 `ghFetch` / `rawFetch`，**禁止直接裸 `fetch()` 访问外网**。
+- **追踪池只由 Cron daily 与 `POST /api/snapshot?universe=1` 触发，同日只跑一次**：它要消耗 10 页 Search（约 1000 仓）并重算三张增量榜，放进每次快照会打满配额。`worker.ts` 只在 daily 窗口附带 `universe=1`；不要把它加进 weekly/monthly 或页面自动快照。
+- **未配置 `GITHUB_TOKEN` 时追踪池只取前 3 页**（300 仓）：Search 匿名限额只有 10 次/分钟，10 页连续请求会触顶并连带拖垮候选池的 Search。这是刻意的配额保护，不是漏取；配置 token 后才会全取 10 页。
 

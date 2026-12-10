@@ -4,6 +4,7 @@
 
 - **一条命令上线**：部署形态是 Cloudflare Workers + D1（`@opennextjs/cloudflare`），本地开发用 miniflare 提供的本地 D1，无需自建数据库。
 - **增量口径可解释**：快照差值 > Trending 官方增量 > 数据不足，界面会明确标注「官方」徽标或「—」。
+- **全站追踪池**：每日按总 star 取前 1000 个仓库写入快照，并用本地差分预计算全站增量榜；这样即使老仓库不在 Trending、也不是窗口内新建，其暴涨仍能进入榜单。
 - **完整交互**：URL 可复现筛选、仓库详情抽屉、明暗主题、骨架屏 / 错误重试 / 空态 / 过期提示。
 - **历史回看**：快照按天积累后，工具栏可直接选择历史日期回看当日榜单（历史视图不显示增量、禁用写入快照）。
 
@@ -16,7 +17,7 @@
 | 图表 | ECharts 6（按需引入，随主题切换配色） |
 | 数据 | Cloudflare D1（SQLite 方言）+ zod 参数校验 |
 | 部署 | Cloudflare Workers（OpenNext）+ D1 + Cron Triggers |
-| 采集 | GitHub Trending HTML（cheerio 解析）+ GitHub REST Search API |
+| 采集 | GitHub Trending HTML（cheerio 解析）+ GitHub REST Search API；每日另按 star 取前 1000 仓刷新追踪池快照 |
 | 字体 / 主题 | next/font（Geist / Geist Mono）+ next-themes |
 
 ## 快速开始
@@ -78,10 +79,12 @@ snapshots (full_name, date, stars, forks, issues, PRIMARY KEY(full_name, date))
 
 ranks (date, window, full_name, rank, PRIMARY KEY(date, window, full_name))
 
+delta_ranks (date, window, full_name, delta, stars, PRIMARY KEY(date, window, full_name))
+
 http_cache (key PK, payload, fetched_at, expires_at)
 ```
 
-同一天重复写入只会覆盖当天记录（幂等），`ranks` 用于计算 `rankDelta`（名次涨跌）。
+同一天重复写入只会覆盖当天记录（幂等），`ranks` 用于计算 `rankDelta`（名次涨跌），`delta_ranks` 保存追踪池按日预计算的各窗口增量榜（请求时只读这张小表，不做全表扫描）。
 
 表结构由 `src/lib/db/driver.ts` 的 `SCHEMA_STATEMENTS` 在**首次访问时自动创建**（`CREATE TABLE IF NOT EXISTS`），不需要手动执行迁移；本地删除 `.wrangler/` 目录即清空本地库。
 
@@ -94,9 +97,9 @@ http_cache (key PK, payload, fetched_at, expires_at)
 | GET | `/api/rankings` | 榜单主接口。参数：`window=daily\|weekly\|monthly\|all`（默认 `weekly`）、`dimension=star-delta\|new-repos\|language\|topic\|owner`（默认 `star-delta`）、`language`、`topic`、`keyword`、`limit`（默认 20，收敛到 1–50）、`date=YYYY-MM-DD`（历史快照）。返回 `DashboardData` + `total` / `limit` / `windowLabel` / `deltaSource` / `deltaSources`。非法 `window` / `dimension` / `date` 返回 400；`date` 合法但当天没有快照返回 404。`degraded`（`boolean`）为 `true` 表示 Trending 与 Search 两条上游全部失败，此时 `updatedAt` 为空字符串；与 `stale`（是否用了过期缓存）是两个独立字段。带 `date` 时响应中 `historical: true`、`snapshotDate` 为该日、所有 `delta` 为 `null`（历史快照只存当日名次与总量，没有增量口径）。 |
 | GET | `/api/repos/[...slug]` | 仓库详情，`slug = owner/name`，可选 `window`。返回 `{ fullName, repo, window, history, delta, deltaSource }`；不存在返回 404。 |
 | GET | `/api/history` | 快照序列。参数：`fullName=owner/name`、`days`（1–365，默认 30）。无快照返回 `points: []` 而非报错。 |
-| POST | `/api/snapshot` | 抓取并写入快照。`window` 可放查询串或请求体（查询串优先），默认 `weekly`；带 `prune=1` 时顺带清理过期缓存（Daily Cron 用）。成功返回 `{ ok:true, window, date, repos, snapshots, sources, enriched }`（`enriched` 是快照后元数据补全的 `attempted/succeeded/failed` 统计）。仅同源请求允许，跨站 `Origin` 返回 403；配置 `SNAPSHOT_TOKEN` 后缺少或错误令牌返回 401；两条上游全部失败返回 503 `{ ok:false, error, sources }`；按 window 隔离的进程内防重入（不同窗口互不阻塞）。 |
+| POST | `/api/snapshot` | 抓取并写入快照。`window` 可放查询串或请求体（查询串优先），默认 `weekly`；`universe=1` 时额外刷新每日追踪池（按 star 取前 1000 仓写快照并重算增量榜，未配置 `GITHUB_TOKEN` 时只取 3 页）；带 `prune=1` 时顺带清理过期缓存（Daily Cron 用）。成功返回 `{ ok:true, window, date, repos, snapshots, sources, enriched }`，带 `universe=1` 时再加 `universe: { ok, requested, fetched, pages, deltaRanks, error? }`（`enriched` 是快照后元数据补全的 `attempted/succeeded/failed` 统计）。仅同源请求允许，跨站 `Origin` 返回 403；配置 `SNAPSHOT_TOKEN` 后缺少或错误令牌返回 401；两条上游全部失败返回 503 `{ ok:false, error, sources }`；按 window 隔离的进程内防重入（不同窗口互不阻塞）。 |
 | GET | `/api/snapshot-dates` | 可用历史快照日期（降序，最多 90 个）。返回 `{ dates: string[] }`，空库返回空数组；前端据此决定是否显示历史入口。 |
-| GET | `/api/health` | 健康检查。返回 `{ ok:true, checkedAt, db:{ repos, snapshots, ranks, cacheLive, cacheExpired, lastSnapshotDate } }`；数据库不可用返回 503。可直接接 Uptime 探针。 |
+| GET | `/api/health` | 健康检查。返回 `{ ok:true, checkedAt, db:{ repos, snapshots, ranks, cacheLive, cacheExpired, lastSnapshotDate, deltaRanks:{ latestDate, rows } } }`；`deltaRanks` 反映追踪池预计算是否在正常产出（`latestDate` 落后说明每日刷新断了）；数据库不可用返回 503。可直接接 Uptime 探针。 |
 
 `GET /api/rankings` 在生产 Worker 上套了一层 30 秒边缘缓存（`caches.default`，响应头 `x-edge-cache: HIT|MISS`）。注意 Worker 直接返回的响应不会只凭 `Cache-Control` 进入 Cloudflare 站点缓存，必须显式写 Cache API；本地 Node 运行时该层自动跳过。
 
@@ -109,6 +112,8 @@ curl 'http://localhost:3000/api/history?fullName=vercel/next.js&days=30'
 curl -X POST 'http://localhost:3000/api/snapshot' -H 'Content-Type: application/json' -d '{"window":"weekly"}'
 curl 'http://localhost:3000/api/rankings?window=weekly&date=2026-12-10'
 curl 'http://localhost:3000/api/snapshot-dates'
+# 手动刷新每日追踪池（写入约 1000 仓快照并重算增量榜）
+curl -X POST 'http://localhost:3000/api/snapshot?universe=1'
 # 线上触发快照必须带令牌（与 Cron 使用同一个 secret）
 curl -X POST 'https://<worker>.workers.dev/api/snapshot?window=weekly' -H "Authorization: Bearer $SNAPSHOT_TOKEN"
 ```

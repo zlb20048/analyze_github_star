@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getDbStats } from '@/lib/db';
+import { getDbStats, getDeltaRanksStats } from '@/lib/db';
 
 /**
  * 使用 Node 运行时：健康检查要真正触碰 D1 绑定
@@ -23,11 +23,14 @@ export const dynamic = 'force-dynamic';
  */
 export async function GET(): Promise<NextResponse> {
   try {
-    const db = await getDbStats();
+    // 并行读取：两个统计互不依赖，串行会多一次无谓的 D1 往返
+    const [db, deltaRanks] = await Promise.all([getDbStats(), getDeltaRanksStats()]);
     return NextResponse.json({
       ok: true,
       checkedAt: new Date().toISOString(),
-      db,
+      // deltaRanks 反映追踪池预计算是否在正常产出：latestDate 落后说明每日刷新断了，
+      // rows=0 说明还没有任何窗口完成过预计算
+      db: { ...db, deltaRanks },
     });
   } catch (error) {
     console.error('[api/health] 数据库探测失败：', error);

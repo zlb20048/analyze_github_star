@@ -2,14 +2,23 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { RepoRecord } from '../types';
 import { setDbDriver } from './driver';
 import {
+  computeUniverseDeltas,
   getDbStats,
+  getDeltaRanksStats,
+  getLatestDeltaRanks,
   getRankedSnapshotForDate,
   getRanksDates,
   getRepo,
   getRepos,
+  getUniverseRefreshedAt,
+  markUniverseRefreshed,
+  pruneDeltaRanks,
   pruneHttpCache,
+  pruneUniverseSnapshots,
   readHttpCache,
   recordSnapshots,
+  recordUniverseSnapshots,
+  replaceDeltaRanks,
   upsertRepos,
   writeHttpCache,
 } from './index';
@@ -238,5 +247,153 @@ describe('历史快照读取', () => {
     expect(one?.url).toBe('https://github.com/batch/one');
     expect(await getRepos(['batch/missing'])).toEqual([]);
     expect(await getRepos([])).toEqual([]);
+  });
+});
+
+/** 相对今天（UTC）偏移若干天的日期，避免把「保留期」测试绑死在某个固定日期上 */
+function utcOffset(days: number): string {
+  return new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+}
+
+describe('delta_ranks 预计算与保留', () => {
+  it('replaceDeltaRanks 同一 (date, window) 先删后写，重算不会叠加旧行', async () => {
+    const window = 'test-overwrite';
+    await replaceDeltaRanks('2031-05-01', window, [
+      { fullName: 'u/one', delta: 100, stars: 10_000 },
+      { fullName: 'u/two', delta: 50, stars: 9_000 },
+    ]);
+    await replaceDeltaRanks('2031-05-01', window, [
+      { fullName: 'u/two', delta: 80, stars: 9_100 },
+    ]);
+
+    const latest = await getLatestDeltaRanks(window, 10);
+    expect(latest.date).toBe('2031-05-01');
+    expect(latest.rows).toEqual([{ fullName: 'u/two', delta: 80, stars: 9_100 }]);
+  });
+
+  it('getLatestDeltaRanks 取 MAX(date)，按 delta 降序、全名升序，并支持 limit', async () => {
+    const window = 'test-order';
+    await replaceDeltaRanks('2031-05-01', window, [
+      { fullName: 'u/old', delta: 999, stars: 1 },
+    ]);
+    await replaceDeltaRanks('2031-05-02', window, [
+      { fullName: 'u/b', delta: 10, stars: 1 },
+      { fullName: 'u/a', delta: 10, stars: 1 },
+      { fullName: 'u/c', delta: 30, stars: 1 },
+    ]);
+
+    const latest = await getLatestDeltaRanks(window, 2);
+    expect(latest.date).toBe('2031-05-02');
+    expect(latest.rows).toEqual([
+      { fullName: 'u/c', delta: 30, stars: 1 },
+      { fullName: 'u/a', delta: 10, stars: 1 },
+    ]);
+    // 未知窗口不应伪造日期
+    expect(await getLatestDeltaRanks('test-missing', 10)).toEqual({ date: null, rows: [] });
+  });
+
+  it('computeUniverseDeltas 只保留覆盖窗口、今天仍在池中且正增量的仓库', async () => {
+    const date = '2032-03-20';
+    // weekly 窗口：基准日必须在 [date-7, date-6]
+    await recordUniverseSnapshots(date, [
+      // 完整覆盖 7 天，正增量 → 入选
+      { fullName: 'ud/covered', stars: 1_500, forks: 1, issues: 1 },
+      // 只有 3 天前，窗口覆盖不足 → 排除
+      { fullName: 'ud/short', stars: 1_300, forks: 1, issues: 1 },
+      // 基准日早于窗口起点，不能拿来冒充 7 天 → 排除
+      { fullName: 'ud/stale-base', stars: 1_200, forks: 1, issues: 1 },
+      // 零增量 → 排除
+      { fullName: 'ud/flat', stars: 1_000, forks: 1, issues: 1 },
+    ]);
+    await recordUniverseSnapshots('2032-03-13', [
+      { fullName: 'ud/covered', stars: 1_000, forks: 1, issues: 1 },
+      { fullName: 'ud/flat', stars: 1_000, forks: 1, issues: 1 },
+    ]);
+    await recordUniverseSnapshots('2032-03-17', [
+      { fullName: 'ud/short', stars: 1_000, forks: 1, issues: 1 },
+    ]);
+    await recordUniverseSnapshots('2032-03-12', [
+      { fullName: 'ud/stale-base', stars: 1_000, forks: 1, issues: 1 },
+    ]);
+    // 昨天还在、今天已掉出追踪池：没有 date 当天快照 → 排除
+    await recordUniverseSnapshots('2032-03-19', [
+      { fullName: 'ud/dropped', stars: 5_000, forks: 1, issues: 1 },
+    ]);
+
+    const rows = await computeUniverseDeltas(date, 'weekly', 7, 200);
+    expect(rows).toEqual([{ fullName: 'ud/covered', delta: 500, stars: 1_500 }]);
+  });
+
+  it('computeUniverseDeltas 按 delta 降序并在 limit 处截断', async () => {
+    const date = '2032-04-10';
+    const names = ['ud/low', 'ud/high', 'ud/mid'];
+    const deltas = [10, 300, 100];
+    await recordUniverseSnapshots(
+      date,
+      names.map((fullName, index) => ({
+        fullName,
+        stars: 10_000 + deltas[index],
+        forks: 0,
+        issues: 0,
+      })),
+    );
+    await recordUniverseSnapshots(
+      '2032-04-03',
+      names.map((fullName) => ({ fullName, stars: 10_000, forks: 0, issues: 0 })),
+    );
+
+    const rows = await computeUniverseDeltas(date, 'weekly', 7, 2);
+    expect(rows.map((row) => row.fullName)).toEqual(['ud/high', 'ud/mid']);
+    expect(rows.map((row) => row.delta)).toEqual([300, 100]);
+  });
+
+  it('pruneDeltaRanks 删除保留期之前的行，保留期内与新数据不受影响', async () => {
+    const window = 'test-prune';
+    await replaceDeltaRanks(utcOffset(-20), window, [
+      { fullName: 'u/old', delta: 1, stars: 1 },
+    ]);
+    await replaceDeltaRanks(utcOffset(-2), window, [
+      { fullName: 'u/new', delta: 2, stars: 2 },
+    ]);
+
+    const removed = await pruneDeltaRanks(14);
+
+    expect(removed).toBeGreaterThanOrEqual(1);
+    const latest = await getLatestDeltaRanks(window, 10);
+    expect(latest.rows).toEqual([{ fullName: 'u/new', delta: 2, stars: 2 }]);
+    const stats = await getDeltaRanksStats();
+    expect(stats.rows).toBeGreaterThanOrEqual(1);
+    // 同一内存库被整个文件共享，其他用例可能写入更晚的日期，这里只断言「有最新日期」
+    expect(stats.latestDate).not.toBeNull();
+  });
+
+  it('pruneUniverseSnapshots 只删除传入追踪池名单的过期快照，不碰候选池仓库', async () => {
+    await recordUniverseSnapshots(utcOffset(-200), [
+      { fullName: 'pu/old', stars: 1, forks: 0, issues: 0 },
+      { fullName: 'pu/candidate', stars: 1, forks: 0, issues: 0 },
+    ]);
+    await recordUniverseSnapshots(utcOffset(-10), [
+      { fullName: 'pu/old', stars: 2, forks: 0, issues: 0 },
+      { fullName: 'pu/fresh', stars: 3, forks: 0, issues: 0 },
+    ]);
+
+    const removed = await pruneUniverseSnapshots(['pu/old', 'pu/fresh', 'pu/missing'], 120);
+
+    expect(removed).toBe(1);
+    const stats = await getDbStats();
+    // old 只剩 10 天前那条；candidate 因不在追踪池名单中，200 天前的快照保留
+    expect(stats.snapshots).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe('追踪池刷新标记', () => {
+  it('markUniverseRefreshed 幂等覆盖，getUniverseRefreshedAt 读回最新日期', async () => {
+    expect(await getUniverseRefreshedAt()).toBeNull();
+
+    await markUniverseRefreshed('2031-06-01');
+    expect(await getUniverseRefreshedAt()).toBe('2031-06-01');
+
+    await markUniverseRefreshed('2031-06-02');
+    expect(await getUniverseRefreshedAt()).toBe('2031-06-02');
   });
 });

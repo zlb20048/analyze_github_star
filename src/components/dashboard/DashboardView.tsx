@@ -664,6 +664,16 @@ export function DashboardView() {
   const coverageInsufficient =
     !isHistorical && !!data && timeWindow !== 'all' && data.coverageDays < WINDOWS[timeWindow].days;
 
+  /**
+   * 候选池是否合并了每日追踪池条目。
+   *
+   * 追踪池增量是「每天按 star 取前 1000 仓做快照、再用本地差分算出」的，
+   * 天然滞后一天；若不在增量说明里点明，用户会把它当成实时增量。
+   * 历史快照视图本来就不展示实时增量，因此那里不提示；实时视图下与覆盖度提示
+   * 共用同一个提示条（覆盖度不足时在同一段文案后追加一句）。
+   */
+  const showUniverseNotice = !isHistorical && data?.universeTracked === true;
+
   return (
     <div className="mx-auto flex max-w-[1440px] flex-col gap-5 px-4 py-5 sm:px-6 sm:py-6">
       <Toolbar
@@ -708,13 +718,25 @@ export function DashboardView() {
             返回实时
           </button>
         </div>
-      ) : coverageInsufficient && data ? (
+      ) : data && (coverageInsufficient || showUniverseNotice) ? (
+        // 覆盖度不足与追踪池说明共用同一个提示条：两者都在解释「增量从哪来」，
+        // 合并展示既不新增遮挡层，也避免同一页面出现两条语义相近的横幅。
         <div className="glass-card flex items-start gap-2.5 rounded-xl px-5 py-3.5 text-[13px] leading-relaxed text-muted">
           <HistoryIcon className="mt-0.5 size-4 shrink-0 text-accent-2" />
           <p>
-            历史数据积累中（快照覆盖 {data.coverageDays} 天，该窗口精确增量需{' '}
-            {WINDOWS[timeWindow].days} 天），增量暂以 Trending 官方数据为准；
-            覆盖达到 {WINDOWS[timeWindow].days} 天后将自动切换为精确的快照差值。
+            {coverageInsufficient ? (
+              <>
+                历史数据积累中（快照覆盖 {data.coverageDays} 天，该窗口精确增量需{' '}
+                {WINDOWS[timeWindow].days} 天），增量暂以 Trending 官方数据为准；
+                覆盖达到 {WINDOWS[timeWindow].days} 天后将自动切换为精确的快照差值。
+              </>
+            ) : null}
+            {showUniverseNotice ? (
+              // 规格要求的原句，点明滞后来源；覆盖度文案存在时用空格分隔成两句话。
+              <span className={coverageInsufficient ? 'ml-1.5' : undefined}>
+                部分增量来自每日快照追踪池，最多每天更新一次。
+              </span>
+            ) : null}
           </p>
         </div>
       ) : null}

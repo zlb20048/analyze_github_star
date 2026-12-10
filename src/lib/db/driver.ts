@@ -79,7 +79,18 @@ export const SCHEMA_SQL = `
     expires_at TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS delta_ranks (
+    date      TEXT NOT NULL,
+    window    TEXT NOT NULL,
+    full_name TEXT NOT NULL,
+    delta     INTEGER NOT NULL,
+    stars     INTEGER NOT NULL,
+    PRIMARY KEY (date, window, full_name)
+  );
+
   CREATE INDEX IF NOT EXISTS idx_http_cache_expires ON http_cache(expires_at);
+
+  CREATE INDEX IF NOT EXISTS idx_delta_ranks_date_window ON delta_ranks(date, window);
 `;
 
 /**

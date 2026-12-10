@@ -13,9 +13,10 @@ export const runtime = 'nodejs';
 /** 手动触发写入，禁止任何静态化处理 */
 export const dynamic = 'force-dynamic';
 
-/** 请求体：window 可选，默认 weekly */
+/** 请求体：window 可选，默认 weekly；universe 可选，默认不刷新追踪池 */
 const bodySchema = z.object({
   window: z.enum(['daily', 'weekly', 'monthly', 'all']).optional(),
+  universe: z.boolean().optional(),
 });
 
 /**
@@ -36,6 +37,9 @@ let warnedMissingSnapshotToken = false;
  *   浏览器的 fetch 用 JSON 体；两种入口必须都能生效（曾经只读请求体，
  *   导致定时任务三个窗口实际都跑了默认窗口，见 CLAUDE.md 的踩坑记录）。
  * - `prune=1`：顺带清理过期缓存行（Daily Cron 使用；普通快照不需要）。
+ * - `universe=1`：主流程成功后刷新每日追踪池（Daily Cron 使用；weekly/monthly 不加，
+ *   避免同一小时三次抓取头部 Search 结果把配额打满）。
+ *   查询串优先、JSON 体 `universe: true` 兜底，与 window 的解析方式保持一致。
  */
 export async function POST(request: Request): Promise<NextResponse> {
   // 同源校验：任意页面都能用表单 POST 触发这个接口，必须拦截跨站请求。
@@ -92,8 +96,25 @@ export async function POST(request: Request): Promise<NextResponse> {
   const window = parsedWindow?.success ? parsedWindow.data : parsed.data.window;
   const shouldPrune = searchParams.get('prune') === '1';
 
+  // universe 只认显式开启：查询串 1/true 为真、0/false 为假，非法值直接 400，
+  // 避免 `universe=yes` 这类拼写错误被静默当成 false 而让 Cron 漏跑追踪池。
+  const queryUniverse = searchParams.get('universe');
+  let universe: boolean;
+  if (queryUniverse === null) {
+    universe = parsed.data.universe ?? false;
+  } else if (queryUniverse === '1' || queryUniverse === 'true') {
+    universe = true;
+  } else if (queryUniverse === '0' || queryUniverse === 'false') {
+    universe = false;
+  } else {
+    return NextResponse.json(
+      { error: `非法 universe "${queryUniverse}"，合法值：1 或 0` },
+      { status: 400 },
+    );
+  }
+
   try {
-    const result = await fetchAndPersistSnapshot(window);
+    const result = await fetchAndPersistSnapshot(window, universe);
     if (shouldPrune) {
       // 清理失败不能影响快照结果：缓存清理只是维护动作，下一次 Cron 会再试
       try {

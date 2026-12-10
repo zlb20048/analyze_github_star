@@ -111,3 +111,108 @@ export async function searchRepos(options: SearchOptions): Promise<CachedResult<
     return (data.items ?? []).map(mapSearchItem);
   });
 }
+
+/** 追踪池的搜索条件：GitHub Search API 最多只能翻到 1000 条结果 */
+const TOP_STARS_QUERY = 'stars:>5000';
+/** 追踪池最多抓取的页数；10 页 × 100 条正好是 Search API 的结果上限 */
+const TOP_STARS_MAX_PAGES = 10;
+/**
+ * 匿名调用时收敛到的页数。
+ * 未配置 GITHUB_TOKEN 时 Search 限流为 10 次/分钟，抓满 10 页会挤占其他查询配额，
+ * 因此只保证覆盖前 300 名，并在日志里提示配置令牌。
+ */
+const TOP_STARS_PAGES_NO_TOKEN = 3;
+
+/** 是否已经提示过「未配置 GITHUB_TOKEN，追踪池降级为 3 页」 */
+let warnedMissingGithubToken = false;
+
+/**
+ * 追踪池抓取失败：所有页都没有可用数据（网络、限流或上游异常）。
+ *
+ * 单独定义错误类型，让 universe 层能把它转换成 `universe.ok=false` 的可识别结果，
+ * 而不是把普通异常原样抛给 `/api/snapshot`。
+ */
+export class TopStarsFetchError extends Error {
+  /** 实际尝试的页数，便于调用方记录摘要 */
+  readonly pagesRequested: number;
+
+  constructor(pagesRequested: number, cause?: unknown) {
+    super(`追踪池抓取失败：${pagesRequested} 页均未取得数据`);
+    this.name = 'TopStarsFetchError';
+    this.pagesRequested = pagesRequested;
+    if (cause instanceof Error) this.cause = cause;
+  }
+}
+
+/**
+ * 抓取 star 数最高的仓库，作为每日追踪池。
+ *
+ * 为什么串行翻页而不是并行：Search API 对匿名调用限流很严，并行请求更容易触发
+ * 二级限流；串行还能在某一页失败时立刻停止，保留前面已经拿到的数据。
+ * 单页失败只记录警告并返回已取到的部分，全部失败才抛出 `TopStarsFetchError`。
+ *
+ * 每页独立走 `withCache`：上游故障时可以降级到该页的旧缓存，且 6 小时 TTL
+ * 与现有 Search 查询一致，不会让追踪池变成额外的限流来源。
+ *
+ * @param pages 期望抓取的页数（每页 100 条），会被收敛到 [1, 10]；
+ *   无 GITHUB_TOKEN 时进一步收敛到 3 页
+ * @returns repos 已按 fullName 去重；pages 为实际成功读取的页数（含空页）
+ */
+export async function fetchTopStarsRepos(
+  pages: number,
+): Promise<{ repos: RepoRecord[]; pages: number }> {
+  const requested = Number.isFinite(pages)
+    ? Math.min(Math.max(Math.trunc(pages), 1), TOP_STARS_MAX_PAGES)
+    : 1;
+  const hasToken = Boolean(process.env.GITHUB_TOKEN);
+  const effectivePages = hasToken ? requested : Math.min(requested, TOP_STARS_PAGES_NO_TOKEN);
+
+  if (!hasToken && !warnedMissingGithubToken) {
+    warnedMissingGithubToken = true;
+    console.warn(
+      `[search] 未配置 GITHUB_TOKEN，追踪池仅抓取前 ${TOP_STARS_PAGES_NO_TOKEN} 页，覆盖率会下降`,
+    );
+  }
+
+  const repos = new Map<string, RepoRecord>();
+  let pagesFetched = 0;
+  let lastError: unknown = null;
+
+  for (let page = 1; page <= effectivePages; page += 1) {
+    const params = new URLSearchParams({
+      q: TOP_STARS_QUERY,
+      sort: 'stars',
+      order: 'desc',
+      per_page: '100',
+      page: String(page),
+    });
+    // 每页单独缓存：Search 的 page 参数会改变结果集，不能共用一个 key
+    const key = `search:topstars:${page}:v1`;
+
+    try {
+      const result = await withCache<RepoRecord[]>(key, SEARCH_TTL_MS, async () => {
+        const data = await ghJson<SearchResponse>(`${SEARCH_URL}?${params.toString()}`);
+        return (data.items ?? []).map(mapSearchItem);
+      });
+      pagesFetched += 1;
+      for (const repo of result.value) {
+        // Search 结果理论上不会重复，但页码边界漂移时可能出现同一条，按全名去重
+        if (!repos.has(repo.fullName)) repos.set(repo.fullName, repo);
+      }
+      // 空页说明已经到结果末尾，继续翻页只会浪费配额
+      if (result.value.length === 0) break;
+    } catch (error) {
+      lastError = error;
+      console.warn(
+        `[search] 追踪池第 ${page}/${effectivePages} 页抓取失败，保留已取到的 ${repos.size} 条：`,
+        error,
+      );
+      break;
+    }
+  }
+
+  if (repos.size === 0) {
+    throw new TopStarsFetchError(effectivePages, lastError);
+  }
+  return { repos: [...repos.values()], pages: pagesFetched };
+}

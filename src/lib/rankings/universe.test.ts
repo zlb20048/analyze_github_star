@@ -1,0 +1,238 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { RepoRecord } from '../types';
+import {
+  DELTA_RANKS_RETENTION_DAYS,
+  UNIVERSE_PAGES,
+  UNIVERSE_PAGES_NO_TOKEN,
+  UNIVERSE_SNAPSHOT_RETENTION_DAYS,
+  UNIVERSE_TOP_N,
+  refreshUniverse,
+} from './universe';
+
+/**
+ * 追踪池编排层（refreshUniverse）单测。
+ *
+ * 数据库与 Search 采集全部 mock：这里验证的是「同日跳过、失败不抛、写入顺序、
+ * 三窗口汇总、清理与标记」这些编排语义，SQL 与分页细节分别在
+ * db/index.test.ts 与 github/search.test.ts 覆盖。
+ */
+
+const dbMocks = vi.hoisted(() => ({
+  computeUniverseDeltas: vi.fn(),
+  getUniverseRefreshedAt: vi.fn(),
+  markUniverseRefreshed: vi.fn(),
+  pruneDeltaRanks: vi.fn(),
+  pruneUniverseSnapshots: vi.fn(),
+  recordUniverseSnapshots: vi.fn(),
+  replaceDeltaRanks: vi.fn(),
+  upsertRepos: vi.fn(),
+}));
+
+const searchMocks = vi.hoisted(() => ({ fetchTopStarsRepos: vi.fn() }));
+
+vi.mock('../db', () => dbMocks);
+vi.mock('../github/search', () => ({ fetchTopStarsRepos: searchMocks.fetchTopStarsRepos }));
+
+/** 今天的 UTC 日期，与 refreshUniverse 内部判断一致 */
+function today(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function makeRepo(fullName: string, stars = 10_000): RepoRecord {
+  const [owner, name] = fullName.split('/');
+  return {
+    fullName,
+    owner,
+    name,
+    description: null,
+    language: 'TypeScript',
+    stars,
+    forks: 1,
+    issues: 1,
+    createdAt: '2020-01-01T00:00:00Z',
+    pushedAt: '2025-01-01T00:00:00Z',
+    license: 'MIT',
+    topics: ['stars'],
+    url: `https://github.com/${fullName}`,
+    avatarUrl: '',
+  };
+}
+
+const originalToken = process.env.GITHUB_TOKEN;
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  delete process.env.GITHUB_TOKEN;
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+  dbMocks.getUniverseRefreshedAt.mockResolvedValue(null);
+  dbMocks.upsertRepos.mockResolvedValue(undefined);
+  dbMocks.recordUniverseSnapshots.mockResolvedValue(undefined);
+  dbMocks.computeUniverseDeltas.mockResolvedValue([
+    { fullName: 'top/a', delta: 10, stars: 10_000 },
+  ]);
+  dbMocks.replaceDeltaRanks.mockResolvedValue(undefined);
+  dbMocks.pruneDeltaRanks.mockResolvedValue(0);
+  dbMocks.pruneUniverseSnapshots.mockResolvedValue(0);
+  dbMocks.markUniverseRefreshed.mockResolvedValue(undefined);
+  searchMocks.fetchTopStarsRepos.mockResolvedValue({
+    repos: [makeRepo('top/a'), makeRepo('top/b', 9_000)],
+    pages: 3,
+  });
+});
+
+afterEach(() => {
+  if (originalToken === undefined) delete process.env.GITHUB_TOKEN;
+  else process.env.GITHUB_TOKEN = originalToken;
+  vi.restoreAllMocks();
+});
+
+describe('refreshUniverse 同日去重', () => {
+  it('标记日期等于今天时直接返回成功摘要，不再抓取', async () => {
+    dbMocks.getUniverseRefreshedAt.mockResolvedValue(today());
+
+    const result = await refreshUniverse();
+
+    expect(searchMocks.fetchTopStarsRepos).not.toHaveBeenCalled();
+    expect(dbMocks.upsertRepos).not.toHaveBeenCalled();
+    expect(result).toEqual({
+      ok: true,
+      requested: UNIVERSE_PAGES_NO_TOKEN,
+      fetched: 0,
+      pages: 0,
+      deltaRanks: 0,
+    });
+  });
+
+  it('force=true 时跳过同日判断，允许人工补跑', async () => {
+    dbMocks.getUniverseRefreshedAt.mockResolvedValue(today());
+
+    const result = await refreshUniverse({ force: true });
+
+    expect(searchMocks.fetchTopStarsRepos).toHaveBeenCalledWith(UNIVERSE_PAGES_NO_TOKEN);
+    expect(result.ok).toBe(true);
+    expect(result.fetched).toBe(2);
+  });
+
+  it('读取标记失败时按「未刷新」处理，继续抓取而不是让当天永久跳过', async () => {
+    dbMocks.getUniverseRefreshedAt.mockRejectedValue(new Error('db down'));
+
+    const result = await refreshUniverse();
+
+    expect(searchMocks.fetchTopStarsRepos).toHaveBeenCalled();
+    expect(result.ok).toBe(true);
+  });
+});
+
+describe('refreshUniverse 成功路径', () => {
+  it('抓取 → upsert → 写快照 → 三窗口预计算 → 清理 → 写标记，并汇总摘要字段', async () => {
+    // 用拼接构造假令牌，避免测试文件里出现看起来像真实密钥的字符串
+    process.env.GITHUB_TOKEN = ['unit', 'test', 'token'].join('-');
+    dbMocks.computeUniverseDeltas.mockImplementation(async (_date: string, window: string) => {
+      const size = window === 'daily' ? 3 : window === 'weekly' ? 2 : 1;
+      return Array.from({ length: size }, (_, index) => ({
+        fullName: `top/${window}-${index}`,
+        delta: 100 - index,
+        stars: 10_000,
+      }));
+    });
+
+    const result = await refreshUniverse();
+
+    // 有 Token 时请求 10 页，但摘要里的 pages 以实际上游返回为准
+    expect(searchMocks.fetchTopStarsRepos).toHaveBeenCalledWith(UNIVERSE_PAGES);
+    expect(dbMocks.upsertRepos).toHaveBeenCalledWith([
+      expect.objectContaining({ fullName: 'top/a' }),
+      expect.objectContaining({ fullName: 'top/b' }),
+    ]);
+    expect(dbMocks.recordUniverseSnapshots).toHaveBeenCalledWith(
+      today(),
+      expect.arrayContaining([
+        expect.objectContaining({ fullName: 'top/a', stars: 10_000 }),
+      ]),
+    );
+    expect(dbMocks.computeUniverseDeltas).toHaveBeenCalledTimes(3);
+    expect(dbMocks.computeUniverseDeltas).toHaveBeenCalledWith(today(), 'daily', 1, UNIVERSE_TOP_N);
+    expect(dbMocks.computeUniverseDeltas).toHaveBeenCalledWith(today(), 'weekly', 7, UNIVERSE_TOP_N);
+    expect(dbMocks.computeUniverseDeltas).toHaveBeenCalledWith(today(), 'monthly', 30, UNIVERSE_TOP_N);
+    expect(dbMocks.replaceDeltaRanks).toHaveBeenCalledTimes(3);
+    expect(dbMocks.pruneDeltaRanks).toHaveBeenCalledWith(DELTA_RANKS_RETENTION_DAYS);
+    expect(dbMocks.pruneUniverseSnapshots).toHaveBeenCalledWith(
+      ['top/a', 'top/b'],
+      UNIVERSE_SNAPSHOT_RETENTION_DAYS,
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      requested: UNIVERSE_PAGES,
+      fetched: 2,
+      pages: 3,
+      deltaRanks: 6,
+    });
+    expect(dbMocks.markUniverseRefreshed).toHaveBeenCalledWith(today());
+
+    // 标记必须发生在所有写入之后：否则中途失败当天不会再重试
+    const markOrder = dbMocks.markUniverseRefreshed.mock.invocationCallOrder[0];
+    expect(dbMocks.upsertRepos.mock.invocationCallOrder[0]).toBeLessThan(markOrder);
+    expect(dbMocks.replaceDeltaRanks.mock.invocationCallOrder[0]).toBeLessThan(markOrder);
+  });
+
+  it('单个窗口预计算失败只警告，其余窗口与整体仍成功', async () => {
+    dbMocks.computeUniverseDeltas.mockImplementation(async (_date: string, window: string) => {
+      if (window === 'weekly') throw new Error('cte failed');
+      return [{ fullName: `top/${window}`, delta: 5, stars: 1 }];
+    });
+
+    const result = await refreshUniverse();
+
+    expect(result.ok).toBe(true);
+    expect(result.deltaRanks).toBe(2);
+    expect(dbMocks.replaceDeltaRanks).toHaveBeenCalledTimes(2);
+    expect(dbMocks.markUniverseRefreshed).toHaveBeenCalled();
+    expect(console.warn).toHaveBeenCalled();
+  });
+
+  it('清理失败只警告，不影响刷新结果与标记', async () => {
+    dbMocks.pruneDeltaRanks.mockRejectedValue(new Error('prune failed'));
+    dbMocks.pruneUniverseSnapshots.mockRejectedValue(new Error('prune snapshots failed'));
+
+    const result = await refreshUniverse();
+
+    expect(result.ok).toBe(true);
+    expect(dbMocks.markUniverseRefreshed).toHaveBeenCalled();
+  });
+});
+
+describe('refreshUniverse 失败降级', () => {
+  it('抓取全部失败时返回 ok=false 与 error，不写库也不写标记', async () => {
+    searchMocks.fetchTopStarsRepos.mockRejectedValue(new Error('search unavailable'));
+
+    const result = await refreshUniverse();
+
+    expect(result).toEqual({
+      ok: false,
+      requested: UNIVERSE_PAGES_NO_TOKEN,
+      fetched: 0,
+      pages: 0,
+      deltaRanks: 0,
+      error: 'search unavailable',
+    });
+    expect(dbMocks.upsertRepos).not.toHaveBeenCalled();
+    expect(dbMocks.recordUniverseSnapshots).not.toHaveBeenCalled();
+    expect(dbMocks.computeUniverseDeltas).not.toHaveBeenCalled();
+    expect(dbMocks.markUniverseRefreshed).not.toHaveBeenCalled();
+  });
+
+  it('写快照/元数据失败时返回 ok=false，且不进入预计算', async () => {
+    dbMocks.upsertRepos.mockRejectedValue(new Error('d1 write failed'));
+
+    const result = await refreshUniverse();
+
+    expect(result.ok).toBe(false);
+    expect(result.fetched).toBe(2);
+    expect(result.error).toBe('d1 write failed');
+    expect(dbMocks.recordUniverseSnapshots).not.toHaveBeenCalled();
+    expect(dbMocks.computeUniverseDeltas).not.toHaveBeenCalled();
+    expect(dbMocks.markUniverseRefreshed).not.toHaveBeenCalled();
+  });
+});

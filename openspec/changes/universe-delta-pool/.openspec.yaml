@@ -1,0 +1,3 @@
+schema: spec-driven
+created: 2026-12-10
+goal: 扩大候选池到全站追踪池并用本地快照预计算全站 star 增量

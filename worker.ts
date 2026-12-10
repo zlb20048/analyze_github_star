@@ -64,6 +64,8 @@ export default {
     for (const [index, window] of CRON_WINDOWS.entries()) {
       // 最后一个窗口顺带做一次过期缓存清理：一天一次足够，且复用同一次 Cron 触发
       const isLast = index === CRON_WINDOWS.length - 1;
+      // 追踪池只需每天刷新一次；跟随 daily 窗口触发，weekly/monthly 不再重复抓取
+      const withUniverse = window === 'daily';
       try {
         // 只在配置了共享密钥时才附加鉴权头：本地/预览环境没有该 secret，
         // 服务端也有「未配置即放行」的开发路径。
@@ -73,7 +75,7 @@ export default {
         }
         const response = await openNextWorker.fetch(
           new Request(
-            `${INTERNAL_ORIGIN}/api/snapshot?window=${window}${isLast ? '&prune=1' : ''}`,
+            `${INTERNAL_ORIGIN}/api/snapshot?window=${window}${withUniverse ? '&universe=1' : ''}${isLast ? '&prune=1' : ''}`,
             {
               method: 'POST',
               headers,

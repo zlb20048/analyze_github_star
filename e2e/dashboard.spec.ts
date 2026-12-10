@@ -124,6 +124,93 @@ test.describe('GitHub Pulse 仪表盘', () => {
 });
 
 /**
+ * 追踪池增量说明。
+ *
+ * 单独一个 describe 并用 route interception 注入响应：本用例要验证的是
+ * 「服务端标记 universeTracked 后前端如何提示」，与真实上游数据是否含追踪池条目无关。
+ * 拦截也让断言不依赖当天恰好抓到了追踪池，避免用例随机红。
+ */
+test.describe('追踪池增量说明', () => {
+  /** 构造一条最小可渲染的 snapshot 来源条目，字段与 `RankedRepo` 对齐 */
+  const trackedRepo = {
+    fullName: 'acme/tracked-repo',
+    owner: 'acme',
+    name: 'tracked-repo',
+    description: '追踪池样本仓库',
+    language: 'TypeScript',
+    stars: 52000,
+    forks: 1200,
+    issues: 35,
+    createdAt: '2020-01-01T00:00:00Z',
+    pushedAt: '2026-12-01T00:00:00Z',
+    license: 'MIT',
+    topics: [],
+    url: 'https://github.com/acme/tracked-repo',
+    avatarUrl: 'https://avatars.githubusercontent.com/u/1?v=4',
+    delta: 1234,
+    // 追踪池增量属于快照差值，不是 Trending 官方增量
+    deltaSource: 'snapshot',
+    trendRank: null,
+    rankDelta: null,
+  };
+
+  test('universeTracked=true 时展示追踪池提示，snapshot 条目不显示「官方」徽标', async ({ page }) => {
+    await page.route('**/api/rankings*', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          window: 'weekly',
+          dimension: 'star-delta',
+          items: [trackedRepo],
+          newRepos: [],
+          languages: [{ language: 'TypeScript', count: 1, delta: 1234, stars: 52000 }],
+          topics: [],
+          owners: [{ owner: 'acme', count: 1, delta: 1234, stars: 52000 }],
+          totals: { repos: 1, delta: 1234, stars: 52000, newRepos: 0, languages: 1 },
+          updatedAt: new Date().toISOString(),
+          stale: false,
+          degraded: false,
+          // 覆盖度设为充足，确保提示条只为追踪池出现，而不是覆盖率文案顺带渲染
+          coverageDays: 30,
+          historical: false,
+          snapshotDate: null,
+          sources: { trending: true, search: true, snapshots: 0 },
+          total: 1,
+          limit: 20,
+          windowLabel: '本周新增',
+          deltaSource: 'snapshot',
+          deltaSources: { snapshot: 1, trending: 0, insufficient: 0 },
+          universeTracked: true,
+        }),
+      }),
+    );
+
+    await page.goto('/?window=weekly');
+
+    // 提示条文案必须出现，且表格仍正常渲染（提示不能遮挡/替代榜单）
+    await expect(
+      page.getByText('部分增量来自每日快照追踪池，最多每天更新一次。').first(),
+    ).toBeVisible({
+      timeout: FIRST_PAINT_TIMEOUT,
+    });
+    await expect(page.locator('tbody tr')).toHaveCount(1);
+
+    // 「官方」徽标只属于 deltaSource=trending；追踪池条目是 snapshot，不应出现
+    await expect(page.getByText('官方')).toHaveCount(0);
+
+    // 历史快照视图不展示实时增量，因此这句提示也必须消失。
+    // 用「昨天」而不是写死日期：前者永远能通过日期校验，避免用例过时。
+    const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    await page.goto(`/?window=weekly&date=${yesterday}`);
+    await expect(page.getByText(`历史快照 · ${yesterday}`).first()).toBeVisible({
+      timeout: FIRST_PAINT_TIMEOUT,
+    });
+    await expect(page.getByText('部分增量来自每日快照追踪池，最多每天更新一次。')).toHaveCount(0);
+  });
+});
+
+/**
  * 历史快照视图。
  *
  * 单独一个 describe：本组用例需要根据「本地是否已有快照」自适应跳过，

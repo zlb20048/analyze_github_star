@@ -104,6 +104,12 @@ export interface DashboardData {
   historical: boolean;
   /** 历史快照对应的 UTC 日期；实时查询为 null */
   snapshotDate: string | null;
+  /**
+   * 本次榜单是否包含「每日追踪池」条目。
+   * 追踪池增量来自数据库预计算，与 Trending/Search 的实时口径不同；
+   * 前端据此提示用户部分数据来自快照追踪池，而不是实时抓取。
+   */
+  universeTracked: boolean;
   sources: {
     trending: boolean;
     search: boolean;

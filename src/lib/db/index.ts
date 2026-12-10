@@ -9,7 +9,7 @@ import {
 /**
  * 数据访问层。
  *
- * 四条表（repos / snapshots / ranks / http_cache）的 SQL 与本地 SQLite 版本完全一致，
+ * 五条表（repos / snapshots / ranks / http_cache / delta_ranks）的 SQL 与本地 SQLite 版本完全一致，
  * 具体跑在 D1 还是 SQLite 上由驱动决定（见 ./driver.ts），因此这里只写方言无关的语句。
  *
  * 与改造前的重要差异：
@@ -499,4 +499,269 @@ export async function writeHttpCache(key: string, payload: unknown, ttlMs: numbe
        expires_at = excluded.expires_at`,
     [key, JSON.stringify(payload), now.toISOString(), expires.toISOString()],
   );
+}
+
+/**
+ * 只写快照、不写名次。
+ *
+ * 追踪池不是任何一个榜单窗口的名次来源，若复用 recordSnapshots 就必须伪造一个
+ * window，会把上千条无意义的 ranks 行写进表里并污染历史日期选择。这里单独提供
+ * snapshots-only 的写入路径，同一天重复写入仍按主键幂等覆盖。
+ */
+export async function recordUniverseSnapshots(
+  date: string,
+  entries: Array<{ fullName: string; stars: number; forks: number; issues: number }>,
+): Promise<void> {
+  if (entries.length === 0) return;
+  const database = await ensureSchema();
+  const sql = `
+    INSERT INTO snapshots (full_name, date, stars, forks, issues)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(full_name, date) DO UPDATE SET
+      stars = excluded.stars,
+      forks = excluded.forks,
+      issues = excluded.issues
+  `;
+  await runBatched(
+    database,
+    entries.map((entry) => ({
+      sql,
+      params: [entry.fullName, date, entry.stars, entry.forks, entry.issues],
+    })),
+  );
+}
+
+/** 预计算增量榜的一行；window 由调用方（查询函数）限定 */
+export interface DeltaRankRow {
+  fullName: string;
+  delta: number;
+  stars: number;
+}
+
+/**
+ * 覆盖某个 `(date, window)` 的预计算榜单。
+ *
+ * 先删后写而不是逐行 upsert：同一窗口的榜单可能整体缩短（例如部分仓库跌出前 200），
+ * 只做 upsert 会留下上一轮的多余行，导致榜单越算越长。删除与插入放进同一个
+ * runBatched 语句序列，单块内部由驱动的事务保证原子，重跑同一天可以安全覆盖。
+ */
+export async function replaceDeltaRanks(
+  date: string,
+  window: string,
+  rows: DeltaRankRow[],
+): Promise<void> {
+  const database = await ensureSchema();
+  const statements: DbStatement[] = [
+    { sql: 'DELETE FROM delta_ranks WHERE date = ? AND window = ?', params: [date, window] },
+  ];
+  const insertSql = `
+    INSERT INTO delta_ranks (date, window, full_name, delta, stars)
+    VALUES (?, ?, ?, ?, ?)
+  `;
+  for (const row of rows) {
+    statements.push({
+      sql: insertSql,
+      params: [date, window, row.fullName, row.delta, row.stars],
+    });
+  }
+  await runBatched(database, statements);
+}
+
+/**
+ * 读取某窗口最新一天的预计算增量榜。
+ *
+ * 使用 MAX(date) 而不是「今天」：刷新失败时表里保留的是上一次成功的结果，
+ * 调用方（service）再按新鲜度决定是否合并，读表本身不制造「今天有数据」的假象。
+ *
+ * @returns date 为 null 表示该窗口从未预计算过；rows 已按 delta 降序、全名升序
+ */
+export async function getLatestDeltaRanks(
+  window: string,
+  limit: number,
+): Promise<{ date: string | null; rows: DeltaRankRow[] }> {
+  const database = await ensureSchema();
+  const maxRow = await database.first<{ date: string | null }>(
+    'SELECT MAX(date) AS date FROM delta_ranks WHERE window = ?',
+    [window],
+  );
+  const latestDate = maxRow?.date ?? null;
+  if (!latestDate) return { date: null, rows: [] };
+
+  const safeLimit = Number.isFinite(limit) ? Math.max(0, Math.trunc(limit)) : 0;
+  const rows = await database.all<{ full_name: string; delta: number; stars: number }>(
+    `SELECT full_name, delta, stars FROM delta_ranks
+     WHERE window = ? AND date = ?
+     ORDER BY delta DESC, full_name ASC
+     LIMIT ?`,
+    [window, latestDate, safeLimit],
+  );
+  return {
+    date: latestDate,
+    rows: rows.map((row) => ({ fullName: row.full_name, delta: row.delta, stars: row.stars })),
+  };
+}
+
+/** 把 YYYY-MM-DD 往前/后平移指定天数（UTC），用于计算保留期与窗口边界 */
+function shiftDate(date: string, days: number): string {
+  const parsed = Date.parse(`${date}T00:00:00Z`);
+  if (!Number.isFinite(parsed)) return date;
+  return new Date(parsed + days * 86_400_000).toISOString().slice(0, 10);
+}
+
+/**
+ * 按窗口语义预计算追踪池的 star 增量。
+ *
+ * 与 `computeDelta` 的「覆盖窗口」判据保持一致：
+ * - 基准快照取窗口起点之后最早的一天（窗口天数按 `windowDays`）；
+ * - 基准日必须早于今天，且不晚于 `今天 - (windowDays - 1)`，
+ *   即至少覆盖一个完整窗口，否则不产生增量。
+ *
+ * 只返回正增量：跌榜不是榜单要回答的问题，也会让「热门」语义反转。
+ * 结果按 delta 降序、全名升序截断，保证同一份数据每次重算顺序稳定。
+ *
+ * @param date 计算基准日（通常为 UTC 今天）
+ * @param window 窗口名；仅用于调用方语义对齐，SQL 通过 windowDays 表达
+ * @param windowDays 窗口天数（daily=1、weekly=7、monthly=30）
+ * @param limit 最多返回的行数
+ */
+export async function computeUniverseDeltas(
+  date: string,
+  window: string,
+  windowDays: number,
+  limit: number,
+): Promise<DeltaRankRow[]> {
+  void window;
+  const database = await ensureSchema();
+  const days = Number.isFinite(windowDays) ? Math.max(1, Math.trunc(windowDays)) : 1;
+  const safeLimit = Number.isFinite(limit) ? Math.max(0, Math.trunc(limit)) : 0;
+  const fromDate = shiftDate(date, -days);
+  const upperDate = shiftDate(date, -(days - 1));
+
+  const rows = await database.all<{ full_name: string; delta: number; stars: number }>(
+    `WITH latest AS (
+       SELECT full_name, stars, date FROM snapshots s
+       WHERE date = (SELECT MAX(date) FROM snapshots WHERE full_name = s.full_name)
+     ),
+     base AS (
+       SELECT full_name, stars, MIN(date) AS date
+       FROM snapshots
+       WHERE date >= ?
+       GROUP BY full_name
+     )
+     SELECT l.full_name AS full_name, l.stars - b.stars AS delta, l.stars AS stars
+     FROM latest l
+     JOIN base b ON b.full_name = l.full_name
+     WHERE l.date = ?
+       AND b.date < l.date
+       AND b.date <= ?
+       AND l.stars > b.stars
+     ORDER BY delta DESC, l.full_name ASC
+     LIMIT ?`,
+    [fromDate, date, upperDate, safeLimit],
+  );
+
+  return rows.map((row) => ({ fullName: row.full_name, delta: row.delta, stars: row.stars }));
+}
+
+/**
+ * 删除保留期之外的预计算增量榜。
+ *
+ * D1 驱动不返回受影响行数，因此先 COUNT 再 DELETE；并发写入导致的轻微偏差
+ * 只影响日志里的清理条数，不影响删除本身的正确性。
+ */
+export async function pruneDeltaRanks(retentionDays: number): Promise<number> {
+  const database = await ensureSchema();
+  const days = Number.isFinite(retentionDays) ? Math.max(0, Math.trunc(retentionDays)) : 0;
+  const cutoff = shiftDate(new Date().toISOString().slice(0, 10), -days);
+  const row = await database.first<{ count: number }>(
+    'SELECT COUNT(*) AS count FROM delta_ranks WHERE date < ?',
+    [cutoff],
+  );
+  await database.run('DELETE FROM delta_ranks WHERE date < ?', [cutoff]);
+  return row?.count ?? 0;
+}
+
+/**
+ * 删除追踪池仓库保留期之外的快照。
+ *
+ * 只接受调用方传入的追踪池全名，绝不按「全表早于 N 天」直接删：
+ * 候选池（Trending/Search）仓库的快照是历史榜单与增量计算的基础，
+ * 不能被追踪池自己的保留策略误伤。
+ */
+export async function pruneUniverseSnapshots(
+  fullNames: string[],
+  retentionDays: number,
+): Promise<number> {
+  const unique = Array.from(new Set(fullNames.filter((name) => name.length > 0)));
+  if (unique.length === 0) return 0;
+
+  const database = await ensureSchema();
+  const days = Number.isFinite(retentionDays) ? Math.max(0, Math.trunc(retentionDays)) : 0;
+  const cutoff = shiftDate(new Date().toISOString().slice(0, 10), -days);
+  let removed = 0;
+
+  for (const chunk of chunkValues(unique)) {
+    const placeholders = chunk.map(() => '?').join(', ');
+    const row = await database.first<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM snapshots
+       WHERE date < ? AND full_name IN (${placeholders})`,
+      [cutoff, ...chunk],
+    );
+    removed += row?.count ?? 0;
+    await database.run(
+      `DELETE FROM snapshots WHERE date < ? AND full_name IN (${placeholders})`,
+      [cutoff, ...chunk],
+    );
+  }
+
+  return removed;
+}
+
+/**
+ * 追踪池刷新标记在 http_cache 中的键。
+ * 前缀 `universe:` 与 Search/Trending 缓存区分开，便于人工排查与清理。
+ */
+const UNIVERSE_REFRESH_CACHE_KEY = 'universe:refresh:v1';
+
+/**
+ * 刷新标记的有效期：100 年。
+ *
+ * 标记本身按业务日期判断是否同日，不依赖 TTL；使用远期过期时间是为了
+ * 避免 `pruneHttpCache` 把它当作过期缓存删掉，导致同一天被重复抓取。
+ */
+const UNIVERSE_REFRESH_TTL_MS = 100 * 365 * 24 * 60 * 60 * 1000;
+
+/** 读取最近一次成功刷新追踪池的 UTC 日期；从未刷新过时为 null */
+export async function getUniverseRefreshedAt(): Promise<string | null> {
+  const cached = await readHttpCache(UNIVERSE_REFRESH_CACHE_KEY);
+  if (!cached) return null;
+  const payload = cached.payload as { date?: unknown } | null;
+  return typeof payload?.date === 'string' ? payload.date : null;
+}
+
+/** 记录追踪池已成功刷新的 UTC 日期（同日重复调用幂等覆盖） */
+export async function markUniverseRefreshed(date: string): Promise<void> {
+  await writeHttpCache(UNIVERSE_REFRESH_CACHE_KEY, { date }, UNIVERSE_REFRESH_TTL_MS);
+}
+
+/** 健康检查所需的预计算增量榜统计 */
+export async function getDeltaRanksStats(): Promise<{ latestDate: string | null; rows: number }> {
+  const database = await ensureSchema();
+  const row = await database.first<{ latest_date: string | null; row_count: number }>(
+    'SELECT MAX(date) AS latest_date, COUNT(*) AS row_count FROM delta_ranks',
+  );
+  return {
+    latestDate: row?.latest_date ?? null,
+    rows: row?.row_count ?? 0,
+  };
+}
+
+/**
+ * 批量读取仓库基础信息的语义别名。
+ *
+ * 追踪池刷新需要按 full_name 列表回读 repos 元数据；复用 getRepos 的分块逻辑，
+ * 保留独立命名是为了让调用点表达「这是一次按追踪池名单的读取」，而不是复制 SQL。
+ */
+export async function getReposByFullNames(fullNames: string[]): Promise<RepoRecord[]> {
+  return getRepos(fullNames);
 }

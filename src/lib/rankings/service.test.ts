@@ -31,6 +31,7 @@ const dbMocks = vi.hoisted(() => ({
   getSnapshotHistory: vi.fn(),
   getSnapshotHistories: vi.fn(),
   getEarliestSnapshotDate: vi.fn(),
+  getLatestDeltaRanks: vi.fn(),
   getRankAt: vi.fn(),
   getRanksAt: vi.fn(),
   getRankedSnapshotForDate: vi.fn(),
@@ -47,7 +48,12 @@ const upstreamMocks = vi.hoisted(() => ({
   fetchRepoDetail: vi.fn(),
 }));
 
+/** 追踪池编排 mock：服务层只关心「是否调用、结果是否透出」 */
+const universeMocks = vi.hoisted(() => ({ refreshUniverse: vi.fn() }));
+
 vi.mock('../db', () => dbMocks);
+// 只替换 refreshUniverse，常量保留真实值（service 用它限制合并条数）
+vi.mock('./universe', () => ({ UNIVERSE_TOP_N: 200, refreshUniverse: universeMocks.refreshUniverse }));
 vi.mock('../github/trending', () => ({ fetchTrending: upstreamMocks.fetchTrending }));
 // 保留真实导出：RepoNotFoundError 需要真实类，instanceof 才能生效
 vi.mock('../github/search', async (importOriginal) => {
@@ -96,6 +102,7 @@ beforeEach(() => {
   dbMocks.getSnapshotHistory.mockReturnValue([]);
   dbMocks.getSnapshotHistories.mockResolvedValue(new Map());
   dbMocks.getEarliestSnapshotDate.mockReturnValue(null);
+  dbMocks.getLatestDeltaRanks.mockResolvedValue({ date: null, rows: [] });
   dbMocks.getRankAt.mockReturnValue(null);
   dbMocks.getRanksAt.mockResolvedValue(new Map());
   dbMocks.getRankedSnapshotForDate.mockResolvedValue([]);
@@ -103,6 +110,14 @@ beforeEach(() => {
   dbMocks.getRepo.mockReturnValue(null);
   // 详情补全默认视为「上游查不到」：单个用例需要时自行改为成功返回
   upstreamMocks.fetchRepoDetail.mockRejectedValue(new RepoNotFoundError('test/repo'));
+  // 追踪池默认成功但不返回任何条目；需要断言的用例自行覆盖
+  universeMocks.refreshUniverse.mockResolvedValue({
+    ok: true,
+    requested: 3,
+    fetched: 0,
+    pages: 0,
+    deltaRanks: 0,
+  });
 });
 
 describe('getDashboardData 参数校验', () => {
@@ -858,5 +873,157 @@ describe('getDashboardData 回填库内已补全的元数据', () => {
     // Trend 独有仓库拿到库内创建时间，但 issue 数保持上游的 0（库里也是 0）
     expect(byName.get('trend/only')?.createdAt).toBe('2024-01-01T00:00:00Z');
     expect(byName.get('trend/only')?.issues).toBe(5);
+  });
+});
+
+describe('追踪池合并（universe）', () => {
+  /** 今天的 UTC 日期：增量榜新鲜度判断只接受不早于昨天 */
+  function utcToday(): string {
+    return new Date().toISOString().slice(0, 10);
+  }
+
+  it('只补候选池没有的仓库：Trending 条目保留官方增量，追踪池条目使用预计算增量', async () => {
+    const alpha = makeRepo({ fullName: 'a/alpha', stars: 500, language: 'Go' });
+    const fresh = makeRepo({ fullName: 'u/new', stars: 10_000, language: 'Rust' });
+    upstreamMocks.fetchTrending.mockResolvedValue(cached([makeTrending(alpha, 50, 1)]));
+    upstreamMocks.searchRepos.mockResolvedValue(cached([]));
+    dbMocks.getLatestDeltaRanks.mockResolvedValue({
+      date: utcToday(),
+      rows: [
+        { fullName: 'u/new', delta: 900, stars: 10_000 },
+        // 同名条目不应覆盖 Trending 的官方增量（Trending 的 24h 增量更精确）
+        { fullName: 'a/alpha', delta: 9_999, stars: 500 },
+      ],
+    });
+    dbMocks.getRepos.mockResolvedValue([fresh]);
+
+    const data = await getDashboardData({ window: 'weekly', limit: 10 });
+    const byName = new Map(data.items.map((item) => [item.fullName, item]));
+
+    expect(byName.get('u/new')).toMatchObject({ delta: 900, deltaSource: 'snapshot' });
+    expect(byName.get('a/alpha')).toMatchObject({ delta: 50, deltaSource: 'trending' });
+    expect(data.universeTracked).toBe(true);
+    // 预计算条目不再进入快照历史批量读取，避免把整池历史拉进内存
+    expect(dbMocks.getSnapshotHistories).toHaveBeenCalledWith(['a/alpha'], 7);
+    // 聚合也应包含追踪池条目（Rust 只在追踪池仓库里出现）
+    expect(data.languages.map((stat) => stat.language)).toContain('Rust');
+  });
+
+  it('语言/主题/关键词筛选同样作用于追踪池条目，全部被筛掉时 universeTracked=false', async () => {
+    const alpha = makeRepo({ fullName: 'a/alpha', stars: 500, language: 'Go' });
+    const fresh = makeRepo({ fullName: 'u/new', stars: 10_000, language: 'Rust' });
+    upstreamMocks.fetchTrending.mockResolvedValue(cached([makeTrending(alpha, 50, 1)]));
+    upstreamMocks.searchRepos.mockResolvedValue(cached([]));
+    dbMocks.getLatestDeltaRanks.mockResolvedValue({
+      date: utcToday(),
+      rows: [{ fullName: 'u/new', delta: 900, stars: 10_000 }],
+    });
+    dbMocks.getRepos.mockResolvedValue([fresh]);
+
+    const data = await getDashboardData({ window: 'weekly', limit: 10, language: 'Go' });
+
+    expect(data.items.map((item) => item.fullName)).toEqual(['a/alpha']);
+    // 池里确实合并了条目，但被筛选掉后不应再提示「包含追踪池数据」
+    expect(data.universeTracked).toBe(false);
+  });
+
+  it('增量榜早于昨天时整体忽略并警告，不拉取追踪池元数据', async () => {
+    const alpha = makeRepo({ fullName: 'a/alpha', stars: 500 });
+    upstreamMocks.fetchTrending.mockResolvedValue(cached([makeTrending(alpha, 50, 1)]));
+    upstreamMocks.searchRepos.mockResolvedValue(cached([alpha]));
+    dbMocks.getLatestDeltaRanks.mockResolvedValue({
+      date: daysAgo(3),
+      rows: [{ fullName: 'u/late', delta: 900, stars: 10_000 }],
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const data = await getDashboardData({ window: 'weekly', limit: 10 });
+
+    expect(data.items.map((item) => item.fullName)).toEqual(['a/alpha']);
+    expect(data.universeTracked).toBe(false);
+    expect(dbMocks.getRepos).not.toHaveBeenCalledWith(['u/late']);
+    expect(warn).toHaveBeenCalled();
+  });
+
+  it('读取增量榜失败时降级为原候选池，仪表盘仍返回 200 语义的数据', async () => {
+    const alpha = makeRepo({ fullName: 'a/alpha', stars: 500 });
+    upstreamMocks.fetchTrending.mockResolvedValue(cached([makeTrending(alpha, 50, 1)]));
+    upstreamMocks.searchRepos.mockResolvedValue(cached([alpha]));
+    dbMocks.getLatestDeltaRanks.mockRejectedValue(new Error('delta_ranks unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const data = await getDashboardData({ window: 'weekly', limit: 10 });
+
+    expect(data.degraded).toBe(false);
+    expect(data.items.map((item) => item.fullName)).toEqual(['a/alpha']);
+    expect(data.universeTracked).toBe(false);
+  });
+
+  it('all 窗口不合并追踪池（该窗口按总 star 排序，追踪池已在 Search 结果中）', async () => {
+    const alpha = makeRepo({ fullName: 'a/alpha', stars: 500 });
+    upstreamMocks.fetchTrending.mockResolvedValue(cached([makeTrending(alpha, 50, 1)]));
+    upstreamMocks.searchRepos.mockResolvedValue(cached([alpha]));
+
+    const data = await getDashboardData({ window: 'all', limit: 10 });
+
+    expect(dbMocks.getLatestDeltaRanks).not.toHaveBeenCalled();
+    expect(data.universeTracked).toBe(false);
+  });
+});
+
+describe('快照后的追踪池刷新', () => {
+  it('universe=true 时在快照写入与元数据补全之后串行刷新，并透出 universe 结果', async () => {
+    const alpha = makeRepo({ fullName: 'a/alpha', stars: 500 });
+    upstreamMocks.fetchTrending.mockResolvedValue(cached([makeTrending(alpha, 50, 1)]));
+    upstreamMocks.searchRepos.mockResolvedValue(cached([]));
+    universeMocks.refreshUniverse.mockResolvedValue({
+      ok: true,
+      requested: 3,
+      fetched: 2,
+      pages: 3,
+      deltaRanks: 6,
+    });
+
+    const result = await fetchAndPersistSnapshot('weekly', true);
+
+    expect(universeMocks.refreshUniverse).toHaveBeenCalledTimes(1);
+    expect(result.universe).toEqual({
+      ok: true,
+      requested: 3,
+      fetched: 2,
+      pages: 3,
+      deltaRanks: 6,
+    });
+    // 两个字段并存：补全统计照常返回，追踪池失败也不会吞掉它
+    expect(result.enriched).toBeDefined();
+    expect(dbMocks.recordSnapshots.mock.invocationCallOrder[0]).toBeLessThan(
+      universeMocks.refreshUniverse.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('未请求追踪池时 SnapshotResult.universe 为 null', async () => {
+    upstreamMocks.fetchTrending.mockResolvedValue(cached([]));
+    upstreamMocks.searchRepos.mockResolvedValue(cached([]));
+
+    const result = await fetchAndPersistSnapshot('daily');
+
+    expect(universeMocks.refreshUniverse).not.toHaveBeenCalled();
+    expect(result.universe).toBeNull();
+  });
+
+  it('复用在途快照时，带 universe 的调用在原任务成功后补做刷新，且不重复抓取', async () => {
+    const alpha = makeRepo({ fullName: 'a/alpha', stars: 500 });
+    upstreamMocks.fetchTrending.mockResolvedValue(cached([makeTrending(alpha, 50, 1)]));
+    upstreamMocks.searchRepos.mockResolvedValue(cached([]));
+
+    const plain = fetchAndPersistSnapshot('monthly');
+    const withUniverse = fetchAndPersistSnapshot('monthly', true);
+    const [plainResult, universeResult] = await Promise.all([plain, withUniverse]);
+
+    expect(upstreamMocks.fetchTrending).toHaveBeenCalledTimes(1);
+    expect(plainResult.universe).toBeNull();
+    expect(universeResult).not.toBe(plainResult);
+    expect(universeResult.universe?.ok).toBe(true);
+    expect(universeMocks.refreshUniverse).toHaveBeenCalledTimes(1);
   });
 });

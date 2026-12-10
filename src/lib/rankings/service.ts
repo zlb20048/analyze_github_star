@@ -1,5 +1,6 @@
 import {
   getEarliestSnapshotDate,
+  getLatestDeltaRanks,
   getRankedSnapshotForDate,
   getRanksAt,
   getRepo,
@@ -24,6 +25,7 @@ import type {
 import { DIMENSIONS, TIME_WINDOWS, WINDOWS, daysAgo, isTimeWindow, todayUtc } from '../utils';
 import { buildRanking, needsRankDelta } from './build-ranking';
 import { computeDelta, matchesFilters, sortRanked } from './compute';
+import { UNIVERSE_TOP_N, refreshUniverse, type UniverseResult } from './universe';
 
 /**
  * 仪表盘数据组装层。
@@ -146,6 +148,11 @@ export interface SnapshotResult {
   sources: { trending: boolean; search: boolean };
   /** 快照后元数据补全的统计；补全失败不影响本次快照的成功语义 */
   enriched: EnrichmentResult;
+  /**
+   * 追踪池刷新结果；请求未开启 universe 时为 null。
+   * 追踪池失败不会让快照失败，因此这里是「可空结果」而不是异常。
+   */
+  universe: UniverseResult | null;
 }
 
 /** 快照后元数据补全的统计结果 */
@@ -174,6 +181,16 @@ interface RepoPool {
   searchStale: boolean;
   /** 两条上游都未成功过时为 null：表示「从未真正抓取到数据」，不能伪装成当前时间 */
   fetchedAt: string | null;
+  /**
+   * 来自每日追踪池的预计算增量：fullName -> delta。
+   * 这些仓库不再逐条读取快照历史，增量直接使用数据库预计算结果，
+   * 避免把上千个追踪池仓库全部拉进快照历史查询。
+   */
+  precomputed: Map<string, number>;
+  /** 合并进候选池的追踪池仓库全名，用于响应里的 universeTracked 标记 */
+  universeFullNames: Set<string>;
+  /** 合并进候选池的追踪池条目数 */
+  universeCount: number;
 }
 
 /**
@@ -239,9 +256,83 @@ function buildSearchQuery(
 }
 
 /**
+ * 追踪池增量榜允许的最大陈旧天数：只接受「昨天或今天」的预计算。
+ * 更旧的数据意味着刷新链路已经断了几天，继续合并会把过期增量当成当前榜单展示。
+ */
+const UNIVERSE_FRESHNESS_DAYS = 1;
+
+/** 追踪池合并结果；只包含成功并入候选池的仓库 */
+interface UniverseMerge {
+  precomputed: Map<string, number>;
+  universeFullNames: Set<string>;
+}
+
+/**
+ * 把最新一天的追踪池增量榜并入候选池。
+ *
+ * 合并规则（design.md 决策五）：
+ * - 只补候选池里没有的仓库，Trending/Search 已有条目保留实时 star 与官方增量；
+ * - 增量直接使用预计算值，deltaSource 由调用方固定为 snapshot；
+ * - 增量榜超过新鲜度（早于昨天 UTC）或读表/回读元数据失败时整体跳过并警告，
+ *   让榜单退回旧的「纯 Trending/Search」行为，而不是 500；
+ * - all 窗口没有窗口增量语义，不合并。
+ */
+async function mergeUniversePool(
+  window: TimeWindow,
+  repoMap: Map<string, RepoRecord>,
+): Promise<UniverseMerge> {
+  const empty: UniverseMerge = { precomputed: new Map(), universeFullNames: new Set() };
+  if (window === 'all') return empty;
+
+  const freshAfter = daysAgo(UNIVERSE_FRESHNESS_DAYS);
+  try {
+    const latest = await getLatestDeltaRanks(window, UNIVERSE_TOP_N);
+    if (!latest.date || latest.rows.length === 0) return empty;
+    if (latest.date < freshAfter) {
+      console.warn(
+        `[service] 追踪池增量榜已过期（最新 ${latest.date}，要求不早于 ${freshAfter}），本次不合并`,
+      );
+      return empty;
+    }
+
+    // 只补池中不存在的仓库：同名条目可能来自 Trending（有实时增量与名次），不能被预计算值覆盖
+    const missing = latest.rows.filter((row) => !repoMap.has(row.fullName));
+    if (missing.length === 0) return empty;
+
+    const stored = await getRepos(missing.map((row) => row.fullName));
+    const storedMap = new Map(stored.map((repo) => [repo.fullName, repo]));
+    const precomputed = new Map<string, number>();
+    const universeFullNames = new Set<string>();
+    let skipped = 0;
+
+    // 先完成所有可能失败的读取，再统一修改 repoMap，避免半途失败留下不一致的候选池
+    for (const row of missing) {
+      const repo = storedMap.get(row.fullName);
+      if (!repo) {
+        // repos 表缺少元数据时不构造残缺条目；下一次追踪池刷新会重新 upsert
+        skipped += 1;
+        continue;
+      }
+      repoMap.set(row.fullName, repo);
+      precomputed.set(row.fullName, row.delta);
+      universeFullNames.add(row.fullName);
+    }
+    if (skipped > 0) {
+      console.warn(`[service] 追踪池有 ${skipped} 条仓库缺少库内元数据，本次跳过合并`);
+    }
+
+    return { precomputed, universeFullNames };
+  } catch (error) {
+    console.warn(`[service] 读取追踪池增量榜失败（window=${window}），本次不合并：`, error);
+    return empty;
+  }
+}
+
+/**
  * 读取候选仓库池。
  * Trending 提供窗口增量与榜内名次，Search 提供更完整的元数据（createdAt/topics），
  * 两者按 fullName 合并；同名仓库优先保留 Search 的元数据，同时保留 Trending 的增量与名次。
+ * 最后再并入每日追踪池：只补池中没有的仓库，并把它们的增量标记为预计算值。
  *
  * 两条上游**并行**发起：它们互不依赖，串行等待会让首屏耗时等于两者之和。
  * 实测本机经代理出网时单次 GitHub 往返可达 2~5s，串行就是 4~10s 的空转；
@@ -335,6 +426,9 @@ async function loadRepoPool(
     }
   }
 
+  // 追踪池放在最后合并：它只能补缺失仓库，不能覆盖 Trending/Search 的实时口径
+  const universeMerge = await mergeUniversePool(window, repoMap);
+
   return {
     repos: [...repoMap.values()],
     trending,
@@ -344,6 +438,9 @@ async function loadRepoPool(
     searchOk,
     searchStale,
     fetchedAt,
+    precomputed: universeMerge.precomputed,
+    universeFullNames: universeMerge.universeFullNames,
+    universeCount: universeMerge.precomputed.size,
   };
 }
 
@@ -410,18 +507,29 @@ export async function getDashboardData(params: DashboardParams = {}): Promise<Da
 
   // 快照点总数用于 sources.snapshots，反映本地历史积累程度
   let snapshotPoints = 0;
+  // 追踪池条目的增量已预计算，不再读取它们的历史：
+  // 上千个仓库的全量历史既占内存又增加 D1 往返，且预计算结果与 computeDelta 的窗口判据一致。
+  const historyNames = pool.repos
+    .filter((repo) => !pool.precomputed.has(repo.fullName))
+    .map((repo) => repo.fullName);
   // 一次性批量取回整池仓库的历史：逐个 getSnapshotHistory 在 Workers 上就是
   // 几十次到 D1 的往返，首屏会明显变慢（批读见 db.getSnapshotHistories）
-  const historyMap = await getSnapshotHistories(
-    pool.repos.map((repo) => repo.fullName),
-    historyDays,
-  );
+  const historyMap = await getSnapshotHistories(historyNames, historyDays);
   // 逐仓库计算增量：Trending 名次与 Search 元数据在 loadRepoPool 中已按 fullName 合并
   const ranked: RankedRepo[] = pool.repos.map((repo) => {
-    const history = historyMap.get(repo.fullName) ?? [];
-    snapshotPoints += history.length;
     const trend = pool.trending.get(repo.fullName);
-    const { delta, source } = computeDelta(repo.stars, history, window, trend?.delta);
+    const precomputed = pool.precomputed.get(repo.fullName);
+    let delta: number | null;
+    let source: DeltaSource;
+    if (precomputed !== undefined) {
+      // 追踪池增量：口径与「快照差值」一致，因此对前端仍标记为 snapshot
+      delta = precomputed;
+      source = 'snapshot';
+    } else {
+      const history = historyMap.get(repo.fullName) ?? [];
+      snapshotPoints += history.length;
+      ({ delta, source } = computeDelta(repo.stars, history, window, trend?.delta));
+    }
     return {
       ...repo,
       delta,
@@ -470,6 +578,9 @@ export async function getDashboardData(params: DashboardParams = {}): Promise<Da
     // 实时路径明确声明不是历史视图，前端无需猜测字段缺失的含义
     historical: false,
     snapshotDate: null,
+    // 以「过滤后的榜单」为准：追踪池条目可能被语言/主题/关键词全部筛掉，
+    // 这时不应提示用户榜单里混入了快照口径的数据
+    universeTracked: filtered.some((repo) => pool.universeFullNames.has(repo.fullName)),
     sources: {
       trending: pool.trendingOk,
       search: pool.searchOk,
@@ -614,6 +725,8 @@ export async function getHistoricalDashboardData(
     coverageDays: await computeCoverageDays(),
     historical: true,
     snapshotDate: date,
+    // 历史榜严格来自当日 ranks 表，不合并追踪池，也不会有预计算增量
+    universeTracked: false,
     // 历史查询的「来源」是本地快照。trending/search 置 true 是刻意的取舍：
     // 前端的 degraded/上游不可用判断只认这两个布尔值，若置 false 会把
     // 「历史视图」误判成「上游故障」。真正表达数据量的是 snapshots 字段。
@@ -746,18 +859,79 @@ export async function getRepoHistory(fullName: string, days = 30): Promise<Snaps
 const snapshotInFlight = new Map<TimeWindow, Promise<SnapshotResult>>();
 
 /**
+ * 正在执行的追踪池刷新任务。
+ *
+ * 单靠 `http_cache` 的「今日已刷新」标记只能在**写完之后**挡住重复抓取：
+ * 两个请求同时读到空标记时都会各自去抓 10 页 Search。用一个进程内 Promise
+ * 把并发请求收敛成一次抓取，标记仍作为跨进程/重启后的兜底。
+ */
+let universeRefreshInFlight: Promise<UniverseResult> | null = null;
+
+/**
+ * 安全地执行追踪池刷新。
+ *
+ * `refreshUniverse` 内部已把所有失败降级为 `ok=false`，这里再包一层是防御性的：
+ * 追踪池属于「锦上添花」的候选补充，任何意外异常都不能让已经成功的快照请求变成 500。
+ * 并发调用复用同一个 Promise，避免同时消耗上游配额。
+ */
+async function runUniverseRefresh(): Promise<UniverseResult> {
+  if (universeRefreshInFlight) return universeRefreshInFlight;
+
+  const run = (async (): Promise<UniverseResult> => {
+    try {
+      return await refreshUniverse();
+    } catch (error) {
+      console.warn('[service] 追踪池刷新出现未预期异常，已降级：', error);
+      return {
+        ok: false,
+        requested: 0,
+        fetched: 0,
+        pages: 0,
+        deltaRanks: 0,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  })();
+
+  universeRefreshInFlight = run;
+  // 用 then 而非 finally，避免失败时产生未处理的 Promise rejection
+  void run.then(
+    () => {
+      if (universeRefreshInFlight === run) universeRefreshInFlight = null;
+    },
+    () => {
+      if (universeRefreshInFlight === run) universeRefreshInFlight = null;
+    },
+  );
+  return run;
+}
+
+/**
  * 抓取当前榜单并写入 repos/snapshots/ranks。
  * 并发调用（同一 window）会复用同一个 Promise（进程内防重入）；
  * 不同 window 之间互不影响；跨进程并发由 SQLite 的主键幂等写入兜底。
+ *
+ * @param universe 是否在主流程完全成功后再刷新每日追踪池。
+ *   放在快照之后串行执行：追踪池抓取较慢且可能被 Search 限流，
+ *   不能拖慢或影响「当天榜单快照」这一核心写入。
  */
-export async function fetchAndPersistSnapshot(window: TimeWindow = DEFAULT_WINDOW): Promise<SnapshotResult> {
+export async function fetchAndPersistSnapshot(
+  window: TimeWindow = DEFAULT_WINDOW,
+  universe = false,
+): Promise<SnapshotResult> {
   if (!isTimeWindow(window)) {
     throw new InvalidQueryError(`非法 window "${window}"，合法值：${TIME_WINDOWS.join(', ')}`);
   }
   const existing = snapshotInFlight.get(window);
-  if (existing) return existing;
+  if (existing) {
+    const result = await existing;
+    // 复用了正在执行的任务：若它已带追踪池结果就直接返回；
+    // 否则等它成功后再补一次追踪池刷新（同日幂等，不会重复抓取）。
+    if (!universe || result.universe) return result;
+    return { ...result, universe: await runUniverseRefresh() };
+  }
 
-  const run = runSnapshot(window);
+  const run = runSnapshot(window, universe);
   snapshotInFlight.set(window, run);
   // 用 then 而非 finally，避免任务失败时产生未处理的 Promise rejection
   void run.then(
@@ -772,7 +946,7 @@ export async function fetchAndPersistSnapshot(window: TimeWindow = DEFAULT_WINDO
 }
 
 /** 执行一次快照写入（不含锁逻辑） */
-async function runSnapshot(window: TimeWindow): Promise<SnapshotResult> {
+async function runSnapshot(window: TimeWindow, universe: boolean): Promise<SnapshotResult> {
   const pool = await loadRepoPool(window, {});
 
   // 两条上游同时失败时没有任何可信数据：继续往下跑只会以「0 条仓库」的假成功收场，
@@ -825,6 +999,10 @@ async function runSnapshot(window: TimeWindow): Promise<SnapshotResult> {
   // 补全内部已兜住所有异常，不会改变本次快照的成功语义。
   const enriched = await enrichMissingMetadata(pool.repos);
 
+  // 追踪池放在整个原有流程（含元数据补全）完全成功之后：
+  // 它抓取慢、可能触发 Search 限流，失败也只是 ok=false，不影响本次快照的成功语义。
+  const universeResult = universe ? await runUniverseRefresh() : null;
+
   return {
     window,
     date,
@@ -832,6 +1010,7 @@ async function runSnapshot(window: TimeWindow): Promise<SnapshotResult> {
     snapshots: sorted.length,
     sources: { trending: pool.trendingOk, search: pool.searchOk },
     enriched,
+    universe: universeResult,
   };
 }
 

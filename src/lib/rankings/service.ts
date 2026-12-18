@@ -54,6 +54,41 @@ const MAX_SNAPSHOT_REPOS = 100;
 /** 仓库详情页历史曲线回看的天数（仅用于展示，不参与增量计算） */
 const DETAIL_HISTORY_DAYS = 90;
 
+/** 筛选参数最大长度（去除首尾空白后计数），与 route 预校验共用同一上限 */
+export const MAX_FILTER_LENGTH = 64;
+
+/**
+ * 各筛选参数允许的字符集。
+ *
+ * 为什么要在 service 层也校验：language/topic 会被拼进 GitHub Search 查询串，
+ * 任意符号可能破坏查询语法或制造无意义缓存 key；keyword 虽然只在本地匹配，
+ * 同样不应允许控制字符/引号等异常输入进入请求链路。规则放在 service，
+ * 保证 API、命令行与测试直接调用时口径一致。
+ */
+const FILTER_PATTERNS = {
+  // GitHub 语言名：允许 Unicode 字母数字与 C++/C#/Objective-C/Jupyter Notebook 等常见符号
+  language: /^[\p{L}\p{N} .+#_-]+$/u,
+  // GitHub topic：小写字母数字与连字符，首字符必须是字母或数字
+  topic: /^[A-Za-z0-9][A-Za-z0-9-]*$/,
+  // 关键词：允许常见仓库名/描述字符（含 / . _ + # @ -），拒绝引号、分号、控制字符等
+  keyword: /^[\p{L}\p{N} ._+#@\/-]+$/u,
+} as const;
+
+type FilterName = keyof typeof FILTER_PATTERNS;
+
+/**
+ * 快照后元数据补全的默认单次请求上限。
+ *
+ * 从 60 降到 10：Cron 一次触发会串行跑 daily/weekly/monthly 三个窗口，
+ * 每个窗口都补 60 个详情请求会叠加成 180 次外部请求，逼近 Workers 子请求
+ * 与执行时长上限；小批量把风险压到每窗口最多 10 次，剩余留待后续快照补全。
+ */
+export const ENRICH_DEFAULT_LIMIT = 10;
+/** 补全并发上限：适度并发缩短耗时，同时不超过上游既有的并发保护边界 */
+const ENRICH_CONCURRENCY = 3;
+/** 单次快照补全的总时间预算（毫秒）：耗尽后停止发起新请求，不影响已写入的快照 */
+const ENRICH_TIME_BUDGET_MS = 8_000;
+
 /**
  * 查询参数非法。
  * 单独定义错误类型，API 层据此返回 400，而不是把用户输入问题当成 500。
@@ -157,12 +192,32 @@ export interface SnapshotResult {
 
 /** 快照后元数据补全的统计结果 */
 export interface EnrichmentResult {
-  /** 实际发起补全请求的仓库数（已按上限截断） */
+  /** 实际发起补全请求的仓库数（不超过单次请求上限） */
   attempted: number;
   /** 成功拉取详情并回写 repos 的仓库数 */
   succeeded: number;
   /** 补全失败的仓库数（404、限流、超时等），只记录不抛出 */
   failed: number;
+  /**
+   * 符合补全条件但本次未发起请求的仓库数：
+   * 包含超出单次上限的部分，以及时间预算耗尽时未处理的部分。
+   */
+  skipped: number;
+  /**
+   * 是否因时间预算耗尽提前停止。
+   * true 表示在单次上限内仍有候选没来得及发起；false 表示只是正常的「达到上限」或全部处理完。
+   */
+  budgetExhausted: boolean;
+}
+
+/** enrichMissingMetadata 的可选运行参数（主要用于测试注入时钟与预算） */
+export interface EnrichmentOptions {
+  /** 并发上限，默认 3，收敛到 [1, 10] */
+  concurrency?: number;
+  /** 总时间预算（毫秒），默认 8000 */
+  timeBudgetMs?: number;
+  /** 可注入时钟，便于单测确定性验证时间预算耗尽 */
+  now?: () => number;
 }
 
 /** 候选池：仓库列表、Trending 增量索引与上游状态 */
@@ -225,6 +280,35 @@ function cleanFilter(value?: string): string | undefined {
   if (value == null) return undefined;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * 校验单个筛选参数：先清理空白，再检查长度与字符集；非法直接抛 InvalidQueryError（API 层转 400）。
+ * 校验发生在任何 DB/上游调用之前，避免非法输入消耗配额或污染缓存 key。
+ */
+function validateFilter(name: FilterName, value?: string): string | undefined {
+  const cleaned = cleanFilter(value);
+  if (cleaned === undefined) return undefined;
+  if (cleaned.length > MAX_FILTER_LENGTH) {
+    throw new InvalidQueryError(`非法 ${name}：长度不能超过 ${MAX_FILTER_LENGTH} 个字符`);
+  }
+  if (!FILTER_PATTERNS[name].test(cleaned)) {
+    throw new InvalidQueryError(`非法 ${name}：包含不允许的字符`);
+  }
+  return cleaned;
+}
+
+/** 统一校验三个筛选参数，实时与历史查询共用同一规则，防止两套口径漂移 */
+function normaliseFilters(params: DashboardParams): {
+  language?: string;
+  topic?: string;
+  keyword?: string;
+} {
+  return {
+    language: validateFilter('language', params.language),
+    topic: validateFilter('topic', params.topic),
+    keyword: validateFilter('keyword', params.keyword),
+  };
 }
 
 /**
@@ -592,11 +676,8 @@ export async function getDashboardData(params: DashboardParams = {}): Promise<Da
   const window = normaliseWindow(params.window);
   const dimension = normaliseDimension(params.dimension);
   const limit = normaliseLimit(params.limit);
-  const filters = {
-    language: cleanFilter(params.language),
-    topic: cleanFilter(params.topic),
-    keyword: cleanFilter(params.keyword),
-  };
+  // 在读取任何数据之前校验筛选参数，非法输入直接 400 且不触发上游请求（P1-6c）
+  const filters = normaliseFilters(params);
 
   const pool = await loadRepoPool(window, filters);
   // 与快照写 ranks 共用同一套候选池增量计算，保证同一数据下顺序一致（P1-1）
@@ -732,11 +813,7 @@ export async function getHistoricalDashboardData(
   const dimension = normaliseDimension(params.dimension);
   const limit = normaliseLimit(params.limit);
   const date = normaliseSnapshotDate(params.date);
-  const filters = {
-    language: cleanFilter(params.language),
-    topic: cleanFilter(params.topic),
-    keyword: cleanFilter(params.keyword),
-  };
+  const filters = normaliseFilters(params);
 
   const rows = await getRankedSnapshotForDate(window, date);
   if (rows.length === 0) {
@@ -814,60 +891,131 @@ function needsDetailEnrichment(repo: RepoRecord | null): boolean {
 }
 
 /**
+ * 为单条补全请求加上「剩余预算」超时保护。
+ *
+ * 为什么不能只靠 fetchRepoDetail 内部超时：它单次最坏会等待 15 秒（软超时 12s + 硬超时 3s），
+ * 超过补全阶段 8 秒总预算后即使底层请求还挂着，也必须及时释放调用方，否则
+ * Cron 单个窗口仍可能被拖到 Workers 执行时长上限。用 Promise.race 独立计时，
+ * 无论底层 Promise 之后如何落定都不会阻塞快照响应。
+ */
+async function fetchRepoDetailWithBudget(
+  fullName: string,
+  remainingMs: number,
+): Promise<Awaited<ReturnType<typeof fetchRepoDetail>>> {
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) {
+    throw new Error('元数据补全时间预算耗尽');
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      fetchRepoDetail(fullName),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`元数据补全请求超出剩余预算（${Math.round(remainingMs)}ms）`)),
+          remainingMs,
+        );
+      }),
+    ]);
+  } finally {
+    // 成功或失败后都要清掉计时器，避免测试进程/Worker 残留定时句柄
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/**
  * 快照后批量补全缺失的仓库元数据。
  *
  * 背景：Trending 页面不提供 createdAt/pushedAt/license/topics，这类仓库入库后
  * 图表（年龄散点、语言/主题聚合）长期残缺；此前的补全只在用户点开详情时触发，
  * 没人点的仓库永远补不上。这里在每日快照后主动补一次，让数据完整度随时间收敛。
  *
- * 实现约束：
+ * 实现约束（P1-7）：
  * - 只挑缺少 createdAt 或 pushedAt 的仓库，已有完整元数据的绝不请求上游；
- * - 串行调用 `fetchRepoDetail`：它内部已有并发上限、超时与 30 分钟缓存，
- *   串行只是让调用点更简单，不会突破既有的保护边界；
+ * - 单次请求数不超过 `limit`（默认 10），并发不超过 3，避免 Cron 三窗口串行时
+ *   叠加大量外部请求逼近 Workers 子请求/时长上限；
+ * - 受总时间预算约束（默认 8 秒）：预算耗尽后停止领取新候选，进行中的请求按
+ *   剩余预算超时，未处理的候选计入 `skipped` 并置 `budgetExhausted=true`；
  * - 单条失败（RepoNotFoundError、限流、超时等）只计入 failed 并打印警告，
  *   绝不向上抛——补全属于数据质量优化，不能把已经写好的快照标成失败。
  *
  * @param repos 本次参与快照的仓库集合（调用方传入完整候选池，而不是只传 Trending）
- * @param limit 单次补全的仓库数上限，默认 60；超出的留到下一次快照
+ * @param limit 单次补全的仓库数上限，默认 10；超出的留到下一次快照
+ * @param options 并发/时间预算/时钟注入，供测试确定性验证预算行为
  */
 export async function enrichMissingMetadata(
   repos: RepoRecord[],
-  limit = 60,
+  limit = ENRICH_DEFAULT_LIMIT,
+  options: EnrichmentOptions = {},
 ): Promise<EnrichmentResult> {
-  const result: EnrichmentResult = { attempted: 0, succeeded: 0, failed: 0 };
-  const max = Number.isFinite(limit) ? Math.max(0, Math.trunc(limit)) : 0;
-  if (max === 0) return result;
-
   // 按 fullName 去重：候选池理论上已按 fullName 合并，但调用方不保证，
-  // 重复请求同一条仓库只会浪费上游配额。
+  // 重复请求同一条仓库只会浪费上游配额。先完整扫描出全部符合条件的仓库，
+  // 才能把「超出单次上限」的部分如实计入 skipped。
   const seen = new Set<string>();
-  const candidates: string[] = [];
+  const eligible: string[] = [];
   for (const repo of repos) {
-    if (candidates.length >= max) break;
     if (!needsDetailEnrichment(repo)) continue;
     if (seen.has(repo.fullName)) continue;
     seen.add(repo.fullName);
-    candidates.push(repo.fullName);
+    eligible.push(repo.fullName);
   }
 
-  result.attempted = candidates.length;
-  for (const fullName of candidates) {
-    try {
-      const detail = await fetchRepoDetail(fullName);
-      await upsertRepos([detail.value]);
-      result.succeeded += 1;
-    } catch (error) {
-      // 404 说明上游确实没有这个仓库，其余是限流/网络问题；两者都只记录，
-      // 不影响快照结果。日志只打印仓库名与错误，不涉及任何密钥。
-      result.failed += 1;
-      if (error instanceof RepoNotFoundError) {
-        console.warn(`[service] 快照补全：仓库不存在（${fullName}）`);
-      } else {
-        console.warn(`[service] 快照补全失败（${fullName}）：`, error);
+  const max = Number.isFinite(limit) ? Math.max(0, Math.trunc(limit)) : 0;
+  const candidates = eligible.slice(0, max);
+  const result: EnrichmentResult = {
+    attempted: 0,
+    succeeded: 0,
+    failed: 0,
+    skipped: eligible.length,
+    budgetExhausted: false,
+  };
+  if (candidates.length === 0) return result;
+
+  const now = options.now ?? Date.now;
+  const budgetMs =
+    options.timeBudgetMs != null && Number.isFinite(options.timeBudgetMs)
+      ? Math.max(0, Math.trunc(options.timeBudgetMs))
+      : ENRICH_TIME_BUDGET_MS;
+  const concurrency =
+    options.concurrency != null && Number.isFinite(options.concurrency)
+      ? Math.min(Math.max(Math.trunc(options.concurrency), 1), 10)
+      : ENRICH_CONCURRENCY;
+  const deadline = now() + budgetMs;
+
+  // 多个 worker 共享 nextIndex 领取候选：JS 单线程下「读取索引 → 自增 → await」
+  // 之间没有让出点，因此不会重复领取同一条仓库。
+  let nextIndex = 0;
+  const worker = async (): Promise<void> => {
+    while (nextIndex < candidates.length) {
+      // 预算耗尽后不再发起新请求；已发出的请求由 fetchRepoDetailWithBudget 兜住
+      if (now() >= deadline) return;
+      const fullName = candidates[nextIndex];
+      nextIndex += 1;
+      result.attempted += 1;
+      try {
+        const detail = await fetchRepoDetailWithBudget(fullName, deadline - now());
+        await upsertRepos([detail.value]);
+        result.succeeded += 1;
+      } catch (error) {
+        // 404 说明上游确实没有这个仓库，其余是限流/网络/超时问题；两者都只记录，
+        // 不影响快照结果。日志只打印仓库名与错误，不涉及任何密钥。
+        result.failed += 1;
+        if (error instanceof RepoNotFoundError) {
+          console.warn(`[service] 快照补全：仓库不存在（${fullName}）`);
+        } else {
+          console.warn(`[service] 快照补全失败（${fullName}）：`, error);
+        }
       }
     }
-  }
+  };
 
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, candidates.length) }, () => worker()),
+  );
+
+  // skipped 为符合条件但未发起请求的总数（上限截断 + 预算耗尽）；budgetExhausted
+  // 只在「上限内仍有候选未尝试」时为真，用于区分预算耗尽与正常达到单次上限。
+  result.skipped = eligible.length - result.attempted;
+  result.budgetExhausted = result.attempted < candidates.length;
   return result;
 }
 
@@ -1163,7 +1311,63 @@ export function isSameOriginRequest(headers: Headers): boolean {
 }
 
 /** 快照写入鉴权结果；reason 供日志与测试区分放行/拒绝的具体原因 */
-export type SnapshotAuthReason = 'ok' | 'missing-config' | 'missing-token' | 'invalid-token';
+export type SnapshotAuthReason =
+  | 'ok'
+  /** 未配置令牌但按本地开发例外/显式开关放行 */
+  | 'missing-config'
+  /** 未配置令牌且处于生产 + 非本地 Host，已失败关闭 */
+  | 'missing-config-production'
+  | 'missing-token'
+  | 'invalid-token';
+
+/** isSnapshotAuthorized 的可注入上下文；缺省读取 process.env 与 headers.host */
+export interface SnapshotAuthContext {
+  env?: Record<string, string | undefined>;
+  host?: string | null;
+}
+
+/**
+ * 判断请求 Host 是否是本地开发地址。
+ *
+ * 只有在生产运行时里才需要区分本地/非本地：本地 `localhost:3000` 或 `127.0.0.1`
+ * 仍允许无令牌快照；缺失 Host（异常请求）保守视为非本地，从而失败关闭。
+ * `*.localhost` 覆盖 Next 16 dev server 允许的本地子域写法。
+ */
+function isLocalRequestHost(host: string | null | undefined): boolean {
+  if (!host) return false;
+  const trimmed = host.trim().toLowerCase();
+  if (!trimmed) return false;
+  // IPv6 字面量形如 [::1]:3000，先剥掉方括号与端口
+  const hostname = trimmed.startsWith('[')
+    ? trimmed.slice(1, trimmed.indexOf(']') === -1 ? undefined : trimmed.indexOf(']'))
+    : trimmed.split(':')[0];
+  return (
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname === '127.0.0.1' ||
+    hostname === '::1'
+  );
+}
+
+/**
+ * 供健康检查使用的配置告警列表。
+ *
+ * 只暴露「是否配置」的布尔状态与修复提示，绝不读取或输出令牌值本身，
+ * 因为 `/api/health` 是公开端点，可被任意探针访问。
+ */
+export function getSecurityWarnings(
+  env: Record<string, string | undefined> = process.env,
+): Array<{ code: string; message: string }> {
+  const warnings: Array<{ code: string; message: string }> = [];
+  if (!env.SNAPSHOT_TOKEN) {
+    warnings.push({
+      code: 'SNAPSHOT_TOKEN_MISSING',
+      message:
+        '未配置 SNAPSHOT_TOKEN：本地开发会放行快照写入，生产环境将返回 503 拒绝未鉴权请求',
+    });
+  }
+  return warnings;
+}
 
 /**
  * 常量时间字符串比较。
@@ -1192,19 +1396,35 @@ function constantTimeEqual(a: string, b: string): boolean {
  * - `Authorization: Bearer <token>`（worker/cron 等标准客户端）
  * - `x-snapshot-token: <token>`（便于手工 curl，不污染 Authorization 语义）
  *
- * 未配置 `SNAPSHOT_TOKEN` 时返回 `ok: true + missing-config`：这是本地开发的
- * 便利路径，由 route 层打印一次警告，生产环境应始终配置该变量。
+ * 未配置 `SNAPSHOT_TOKEN` 时的边界（P1-5）：
+ * - 存在显式 `ALLOW_INSECURE_SNAPSHOT=1` → 放行（受控环境的逃生开关）；
+ * - 运行时为生产（`NEXTJS_ENV === 'production'`）且请求 Host 非本地 → 失败关闭，
+ *   返回 `missing-config-production`（route 映射 503），避免漏配 secret 时把写库入口暴露给公网；
+ * - 其余情况（本地开发 / 非生产运行时 / 生产但本地 Host）→ 放行并返回 `missing-config`，
+ *   由 route 层打印一次警告。
  *
  * 安全约定：返回值只包含 reason，绝不回显令牌；调用方打印日志时也只能用 reason。
  *
  * @param headers 请求头；Bearer 前缀大小写不敏感，令牌本身大小写敏感
+ * @param context 可选注入环境与 Host（缺省读取 process.env 与 headers.host），便于单测
  */
-export function isSnapshotAuthorized(headers: Headers): {
+export function isSnapshotAuthorized(
+  headers: Headers,
+  context: SnapshotAuthContext = {},
+): {
   ok: boolean;
   reason: SnapshotAuthReason;
 } {
-  const expected = process.env.SNAPSHOT_TOKEN;
+  const env = context.env ?? process.env;
+  const expected = env.SNAPSHOT_TOKEN;
   if (!expected) {
+    if (env.ALLOW_INSECURE_SNAPSHOT === '1') {
+      return { ok: true, reason: 'missing-config' };
+    }
+    const host = context.host !== undefined ? context.host : headers.get('host');
+    if (env.NEXTJS_ENV === 'production' && !isLocalRequestHost(host)) {
+      return { ok: false, reason: 'missing-config-production' };
+    }
     return { ok: true, reason: 'missing-config' };
   }
 

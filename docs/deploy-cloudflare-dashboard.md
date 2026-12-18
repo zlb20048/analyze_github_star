@@ -78,7 +78,7 @@ Worker 页面 → **Settings（设置）→ Variables and Secrets（变量和密
 | 名称 | 类型 | 值 |
 | --- | --- | --- |
 | `GITHUB_TOKEN` | **Secret**（加密） | 一个 GitHub Personal Access Token（无需任何 scope，公开数据只读即可） |
-| `SNAPSHOT_TOKEN` | **Secret**（加密） | 自己生成的一串随机字符（例如 `openssl rand -hex 24`）。不配置的话，任何人只要知道地址就能 `POST /api/snapshot` 消耗配额并写库 |
+| `SNAPSHOT_TOKEN` | **Secret**（加密） | 自己生成的一串随机字符（例如 `openssl rand -hex 24`）。**线上必填**：生产环境（`NEXTJS_ENV=production` 且非本地 Host）未配置时 `/api/snapshot` 会 fail-closed 返回 503，`/api/health` 的 `warnings` 会提示 `SNAPSHOT_TOKEN_MISSING`；这也是 Cron 能继续跑快照的前提 |
 
 `SNAPSHOT_TOKEN` 的作用：`/api/snapshot` 是唯一会抓上游并写库的入口，配置令牌后 Cron（`worker.ts`）会自动带上 `Authorization: Bearer`，手工触发则用：
 
@@ -87,6 +87,8 @@ curl -X POST "https://<你的域名>/api/snapshot?window=weekly" -H "Authorizati
 ```
 
 注意：页面右上角的「快照」按钮在配置令牌后会收到 401 —— 浏览器不可能持有密钥，这是设计取舍；页面会自动禁用该按钮并提示「由每日定时任务自动更新」。
+
+部署后建议 `curl https://<你的域名>/api/health` 确认 `warnings` 为空（未配置 `SNAPSHOT_TOKEN` 会看到 `SNAPSHOT_TOKEN_MISSING`）；若需在受控环境临时放行无令牌快照，可显式设置普通变量 `ALLOW_INSECURE_SNAPSHOT=1`，但不要在生产长期开启。
 
 为什么要加 GITHUB_TOKEN：Cloudflare 的出口 IP 是大量用户共享的，匿名调用 GitHub API 的配额只有 60 次/小时，线上极可能被别人吃满，表现为页面频繁降级（`degraded` / 空榜单）。配上 token 后是 5000 次/小时。同一个令牌还决定每日追踪池的规模：配置后抓取前 10 页（1000 个仓库），未配置只抓前 3 页（300 个），覆盖不足时老仓库的暴涨更难进榜。
 
@@ -103,13 +105,19 @@ Worker 页面 → **Triggers（触发器）→ Cron Triggers**，应能看到 `1
 1. 步骤 3 点 **Deploy** 后会开始第一次构建（约 2–4 分钟）。构建日志里应依次看到 `Next.js build`、`OpenNext — Generating bundle`、`Worker saved in .open-next/worker.js`。
 2. 打开 Worker 的 `https://github-pulse.<你的子域名>.workers.dev`。若子域名还没开通，在 **Settings → Domains & Routes → workers.dev** 处启用。
 3. 首屏应是骨架屏 → 几秒后出现 KPI 与榜单（第一次请求要抓 Trending + Search，冷启动约 3–40 秒；之后命中 D1 缓存，通常 100ms 内）。
-4. 点页面右上角的 **「快照」** 按钮手动触发一次采集，成功后 `snapshots` 表就有当天记录。也可以直接验证接口：
+4. 用带令牌的请求手动触发一次采集，成功后 `snapshots` 表就有当天记录（配置 `SNAPSHOT_TOKEN` 后页面右上角的「快照」按钮会被禁用并返回 401，这是设计取舍）：
+
+   ```bash
+   curl -X POST 'https://github-pulse.<子域名>.workers.dev/api/snapshot?window=weekly' -H "Authorization: Bearer $SNAPSHOT_TOKEN"
+   ```
+
+   也可以直接验证榜单接口：
 
    ```bash
    curl 'https://github-pulse.<子域名>.workers.dev/api/rankings?window=weekly&limit=3'
    ```
 
-   返回 200 且 `degraded: false` 即表示两条上游都通。
+   返回 200 且 `degraded: false` 即表示两条上游都通；`GET /api/health` 返回 200 且 `warnings` 为空表示 `SNAPSHOT_TOKEN` 已正确配置。
 
 ## 以后怎么更新
 
@@ -124,6 +132,10 @@ Worker 页面 → **Triggers（触发器）→ Cron Triggers**，应能看到 `1
 | 部署后接口 500，日志有 `未找到 D1 绑定 DB` | `wrangler.jsonc` 的 `database_id` 还是占位 UUID，或 `binding` 被改成别的名字（代码里固定读 `env.DB`） |
 | 部署后接口 500，日志有 `D1_ERROR` / `no such table` | 极少数情况下首次请求自举失败（例如一次性并发建表）；再刷新一次即可。仍失败则查日志里的 SQL 报错 |
 | 手动 `POST /api/snapshot` 返回 401 | 已配置 `SNAPSHOT_TOKEN` 但请求没带令牌；用 `Authorization: Bearer $SNAPSHOT_TOKEN` 重试 |
+| `POST /api/snapshot` 返回 503 且提示「未配置 SNAPSHOT_TOKEN」 | 生产环境 fail-closed：执行 `wrangler secret put SNAPSHOT_TOKEN`（或控制台添加 Secret）后重新部署；`/api/health` 的 `warnings` 也会提示 |
+| Cron 日志出现 503 / 401 | 先核对 `SNAPSHOT_TOKEN` 是否已配置且与手工触发一致；生产漏配会返回 503 |
+| 本地 `npm run preview` / `wrangler dev --test-scheduled` 触发 Cron 返回 503 | 本地预览同样加载 `wrangler.jsonc` 的 `NEXTJS_ENV=production`，内部 Cron 请求指向 `https://github-pulse.internal`（非本地 Host；Host 缺失同样视为非本地），未配置 `SNAPSHOT_TOKEN` 时按生产 fail-closed 拒绝。在 `.dev.vars` 配置 `SNAPSHOT_TOKEN`（`worker.ts` 会自动带 Bearer 头），或临时设置 `ALLOW_INSECURE_SNAPSHOT=1` |
+| `GET /api/rankings` 返回 429 | 客户端 IP 触发限流（120 次/60 秒/实例），按 `Retry-After` 等待；进程内计数是多实例近似值 |
 | 页面能用但一直降级、`degraded: true` | 没配 `GITHUB_TOKEN`，共享出口 IP 把匿名配额用完了；或 GitHub 侧限流（403/429） |
 | `stale: true` 一直出现 | 上游长时间不可用，接口在用过期缓存兜底；先确认 token 与网络 |
 | Cron 到点没跑 | Triggers 页面看有没有 `17 2 * * *`；Cron 日志在 Worker → Logs（需开启 observability，`wrangler.jsonc` 已开启） |

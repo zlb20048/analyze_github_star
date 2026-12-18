@@ -38,7 +38,7 @@ npm run dev
 # 4. 本地跑真实 Worker 运行时（构建 OpenNext 产物 + wrangler dev，含本地 D1）
 npm run preview
 
-# 5. 单元测试（增量计算、聚合、图表数据转换、快照名次一致性与名次变化列展示条件）
+# 5. 单元测试（增量计算、聚合、图表数据转换、快照名次一致性、名次变化列展示条件、接口鉴权/限流与缓存上限）
 npm test
 
 # 6. 端到端冒烟（首屏出数据、切窗口、筛选、详情抽屉、历史快照视图）
@@ -53,7 +53,8 @@ npm run test:e2e
 | 变量 | 必填 | 说明 |
 | --- | --- | --- |
 | `GITHUB_TOKEN` | 否 | GitHub Personal Access Token（无需任何 scope，公开数据只读即可）。不配置时 GitHub API 配额为 60 次/小时、Search API 10 次/分钟；配置后提升到 5000 次/小时、Search 30 次/分钟。 |
-| `SNAPSHOT_TOKEN` | 线上必填 | `/api/snapshot` 的共享令牌（`Authorization: Bearer` 或 `x-snapshot-token`）。未配置时服务端放行并打印一次警告，仅适用于本地开发；线上不配置等于把「消耗配额 + 写库」的能力对外开放。 |
+| `SNAPSHOT_TOKEN` | 线上必填 | `/api/snapshot` 的共享令牌（`Authorization: Bearer` 或 `x-snapshot-token`）。本地开发（非生产运行时或本地 Host）未配置时放行并打印一次警告；生产环境（`NEXTJS_ENV=production` 且 Host 非 `localhost`/`*.localhost`/`127.0.0.1`/`::1`，缺失 Host 视为非本地）未配置时 fail-closed 返回 503。未配置时（无论环境）`/api/health` 的 `warnings` 都会给出 `SNAPSHOT_TOKEN_MISSING` 告警。 |
+| `ALLOW_INSECURE_SNAPSHOT` | 否 | 仅受控环境使用的逃生开关：设为 `1` 时允许生产环境在未配置 `SNAPSHOT_TOKEN` 时放行快照写入；不要在生产长期开启。 |
 
 `.env` / `.env.local` 会被 Next.js 自动加载；浏览器请求链路上的代码在服务端执行，因此配置的是服务端变量。部署到 Cloudflare 时改用 `wrangler secret put GITHUB_TOKEN` 与 `wrangler secret put SNAPSHOT_TOKEN`（OpenNext 会把字符串绑定写进 `process.env`）。
 
@@ -94,14 +95,16 @@ http_cache (key PK, payload, fetched_at, expires_at)
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/rankings` | 榜单主接口。参数：`window=daily\|weekly\|monthly\|all`（默认 `weekly`）、`dimension=star-delta\|new-repos\|language\|topic\|owner`（默认 `star-delta`）、`language`、`topic`、`keyword`、`limit`（默认 20，收敛到 1–50）、`date=YYYY-MM-DD`（历史快照）。返回 `DashboardData` + `total` / `limit` / `windowLabel` / `deltaSource` / `deltaSources`。非法 `window` / `dimension` / `date` 返回 400；`date` 合法但当天没有快照返回 404。`degraded`（`boolean`）为 `true` 表示 Trending 与 Search 两条上游全部失败，此时 `updatedAt` 为空字符串；与 `stale`（是否用了过期缓存）是两个独立字段。`rankDeltaAvailable`（`boolean`）表示名次变化是否适用：仅实时、非 `all`、`star-delta`、无筛选且读取了历史名次时为 `true`（此时 `rankDelta=null` 表示新上榜），否则为 `false` 且 `rankDelta` 恒为 `null`（不适用，前端隐藏该列）。带 `date` 时响应中 `historical: true`、`snapshotDate` 为该日、所有 `delta` 为 `null`、`rankDeltaAvailable=false`（历史快照只存当日名次与总量，没有增量口径；`new-repos` 的窗口内新建以该 `date` 为锚点）。 |
+| GET | `/api/rankings` | 榜单主接口。参数：`window=daily\|weekly\|monthly\|all`（默认 `weekly`）、`dimension=star-delta\|new-repos\|language\|topic\|owner`（默认 `star-delta`）、`language`、`topic`、`keyword`（去空白后长度 ≤ 64 且受各自字符集限制，非法返回 400）、`limit`（默认 20，收敛到 1–50）、`date=YYYY-MM-DD`（历史快照）。返回 `DashboardData` + `total` / `limit` / `windowLabel` / `deltaSource` / `deltaSources`。非法 `window` / `dimension` / `date` / 筛选参数返回 400；`date` 合法但当天没有快照返回 404。按客户端 IP 限流 120 次/60 秒（优先 `cf-connecting-ip`，否则 `x-forwarded-for` 首段），超限返回 429 + `Retry-After`（进程内 per-isolate 计数，多实例下上限按实例数近似放大）。`degraded`（`boolean`）为 `true` 表示 Trending 与 Search 两条上游全部失败，此时 `updatedAt` 为空字符串；与 `stale`（是否用了过期缓存）是两个独立字段。`rankDeltaAvailable`（`boolean`）表示名次变化是否适用：仅实时、非 `all`、`star-delta`、无筛选且读取了历史名次时为 `true`（此时 `rankDelta=null` 表示新上榜），否则为 `false` 且 `rankDelta` 恒为 `null`（不适用，前端隐藏该列）。带 `date` 时响应中 `historical: true`、`snapshotDate` 为该日、所有 `delta` 为 `null`、`rankDeltaAvailable=false`（历史快照只存当日名次与总量，没有增量口径；`new-repos` 的窗口内新建以该 `date` 为锚点）。 |
 | GET | `/api/repos/[...slug]` | 仓库详情，`slug = owner/name`，可选 `window`。返回 `{ fullName, repo, window, history, delta, deltaSource }`；不存在返回 404。 |
 | GET | `/api/history` | 快照序列。参数：`fullName=owner/name`、`days`（1–365，默认 30）。无快照返回 `points: []` 而非报错。 |
-| POST | `/api/snapshot` | 抓取并写入快照。`window` 可放查询串或请求体（查询串优先），默认 `weekly`；`universe=1` 时先刷新每日追踪池（按 star 取前 1000 仓写快照并重算当天增量榜，未配置 `GITHUB_TOKEN` 时只取 3 页），再基于刷新后的增量榜写入快照名次；带 `prune=1` 时顺带清理过期缓存（Daily Cron 用）。成功返回 `{ ok:true, window, date, repos, snapshots, sources, enriched }`，带 `universe=1` 时再加 `universe: { ok, requested, fetched, pages, deltaRanks, error? }`（`enriched` 是快照后元数据补全的 `attempted/succeeded/failed` 统计）。仅同源请求允许，跨站 `Origin` 返回 403；配置 `SNAPSHOT_TOKEN` 后缺少或错误令牌返回 401；两条上游全部失败返回 503 `{ ok:false, error, sources }`；按 window 隔离的进程内防重入（不同窗口互不阻塞）。 |
+| POST | `/api/snapshot` | 抓取并写入快照。`window` 可放查询串或请求体（查询串优先），默认 `weekly`；`universe=1` 时先刷新每日追踪池（按 star 取前 1000 仓写快照并重算当天增量榜，未配置 `GITHUB_TOKEN` 时只取 3 页），再基于刷新后的增量榜写入快照名次；带 `prune=1` 时顺带清理过期缓存（Daily Cron 用）。成功返回 `{ ok:true, window, date, repos, snapshots, sources, enriched }`，带 `universe=1` 时再加 `universe: { ok, requested, fetched, pages, deltaRanks, error? }`（`enriched = { attempted, succeeded, failed, skipped, budgetExhausted }` 是快照后元数据补全统计：单次最多尝试 10 个、并发 3、总预算 8 秒；`skipped` 含超限与预算耗尽未处理数量，`budgetExhausted` 区分是否因预算耗尽提前停止；补全失败/超时不影响快照成功语义）。仅同源请求允许，跨站 `Origin` 返回 403；配置 `SNAPSHOT_TOKEN` 后缺少或错误令牌返回 401；生产环境未配置令牌（`NEXTJS_ENV=production`、非本地 Host 且未设 `ALLOW_INSECURE_SNAPSHOT=1`）fail-closed 返回 503 `{ error }`；两条上游全部失败返回 503 `{ ok:false, error, sources }`；按 window 隔离的进程内防重入（不同窗口互不阻塞）。 |
 | GET | `/api/snapshot-dates` | 可用历史快照日期（降序，最多 90 个）。返回 `{ dates: string[] }`，空库返回空数组；前端据此决定是否显示历史入口。 |
-| GET | `/api/health` | 健康检查。返回 `{ ok:true, checkedAt, db:{ repos, snapshots, ranks, cacheLive, cacheExpired, lastSnapshotDate, deltaRanks:{ latestDate, rows } } }`；`deltaRanks` 反映追踪池预计算是否在正常产出（`latestDate` 落后说明每日刷新断了）；数据库不可用返回 503。可直接接 Uptime 探针。 |
+| GET | `/api/health` | 健康检查。返回 `{ ok:true, checkedAt, db:{ repos, snapshots, ranks, cacheLive, cacheExpired, lastSnapshotDate, deltaRanks:{ latestDate, rows } }, warnings:[{ code, message }] }`；`deltaRanks` 反映追踪池预计算是否在正常产出（`latestDate` 落后说明每日刷新断了）；未配置 `SNAPSHOT_TOKEN` 时 `warnings` 带 `SNAPSHOT_TOKEN_MISSING`（只暴露配置状态，不泄漏令牌值）；数据库不可用返回 503。可直接接 Uptime 探针。 |
 
-`GET /api/rankings` 在生产 Worker 上套了一层 30 秒边缘缓存（`caches.default`，响应头 `x-edge-cache: HIT|MISS`）。注意 Worker 直接返回的响应不会只凭 `Cache-Control` 进入 Cloudflare 站点缓存，必须显式写 Cache API；本地 Node 运行时该层自动跳过。
+`GET /api/rankings` 在生产 Worker 上套了一层 30 秒边缘缓存（`caches.default`，响应头 `x-edge-cache: HIT|MISS`）。注意 Worker 直接返回的响应不会只凭 `Cache-Control` 进入 Cloudflare 站点缓存，必须显式写 Cache API；本地 Node 运行时该层自动跳过。速率限制在边缘缓存之前执行：429 不进缓存、不读 D1/上游；计数为 per-isolate 最佳努力，进程内 IP 计数表上限 5000（满时先清理过期窗口，再按插入顺序淘汰最旧条目）。
+
+进程内上游缓存有界（最多 256 条 LRU + TTL 过期淘汰），`http_cache` 会在写路径按小时节流自动清理过期超过 7 天的行（Cron `prune=1` 仍是每日兜底）；极端筛选组合下旧 key 被淘汰后回落到 `http_cache`，只影响命中率不影响正确性。
 
 示例：
 
@@ -118,9 +121,13 @@ curl -X POST 'http://localhost:3000/api/snapshot?universe=1'
 curl -X POST 'https://<worker>.workers.dev/api/snapshot?window=weekly' -H "Authorization: Bearer $SNAPSHOT_TOKEN"
 ```
 
+注意：线上（`NEXTJS_ENV=production` 且非本地 Host）漏配 `SNAPSHOT_TOKEN` 时 `/api/snapshot` 会 fail-closed 返回 503，而不是对外开放；上线后请检查 `GET /api/health` 的 `warnings` 是否为空。
+
 ## 定时快照
 
 **线上**：`wrangler.jsonc` 里的 `triggers.crons` 每天 02:17 UTC 触发一次，`worker.ts` 的 `scheduled` 会串行请求内部 `/api/snapshot`（daily → weekly → monthly），无需额外服务。本地可用 `npx wrangler dev --test-scheduled` 后访问 `http://127.0.0.1:8787/cdn-cgi/handler/scheduled?cron=17+2+*+*+*` 触发。
+
+> 本地预览注意：`npm run preview` / `wrangler dev` 会加载 `wrangler.jsonc` 的 `NEXTJS_ENV=production`，而内部 Cron 请求指向 `https://github-pulse.internal`（非本地 Host；Host 缺失同样视为非本地）。若未配置 `SNAPSHOT_TOKEN`，`/api/snapshot` 会按生产 fail-closed 返回 503。本地验证 Cron 前请在 `.dev.vars` 中配置 `SNAPSHOT_TOKEN`（`worker.ts` 会自动带上 `Authorization: Bearer`），或临时设置 `ALLOW_INSECURE_SNAPSHOT=1`。
 
 **手动 / 本地**：`npm run snapshot` 是一个 HTTP 客户端，打的是运行中的服务（`npm run dev` 或线上部署），口径与接口完全一致：
 

@@ -12,6 +12,7 @@ import {
   getHistoricalDashboardData,
   getRepoDetail,
   getRepoHistory,
+  getSecurityWarnings,
   isSameOriginRequest,
   isSnapshotAuthorized,
 } from './service';
@@ -155,6 +156,82 @@ describe('getDashboardData 参数校验', () => {
     expect((await getDashboardData({ limit: 200 })).limit).toBe(50);
     expect((await getDashboardData({ limit: 0 })).limit).toBe(1);
     expect((await getDashboardData({ limit: Number.NaN })).limit).toBe(20);
+  });
+
+  it('筛选参数超长或包含非法字符时抛出 InvalidQueryError，且不触发任何上游请求（P1-6c）', async () => {
+    await expect(getDashboardData({ language: 'Go'.repeat(40) })).rejects.toBeInstanceOf(
+      InvalidQueryError,
+    );
+    await expect(getDashboardData({ topic: 'bad topic' })).rejects.toBeInstanceOf(
+      InvalidQueryError,
+    );
+    await expect(getDashboardData({ keyword: 'hello;drop' })).rejects.toBeInstanceOf(
+      InvalidQueryError,
+    );
+    await expect(getDashboardData({ language: 'Go<script>' })).rejects.toBeInstanceOf(
+      InvalidQueryError,
+    );
+    expect(upstreamMocks.fetchTrending).not.toHaveBeenCalled();
+    expect(upstreamMocks.searchRepos).not.toHaveBeenCalled();
+  });
+
+  it('历史查询同样拒绝非法筛选参数，且不读取快照数据', async () => {
+    await expect(
+      getHistoricalDashboardData({ date: '2026-01-02', keyword: 'x'.repeat(65) }),
+    ).rejects.toBeInstanceOf(InvalidQueryError);
+    expect(dbMocks.getRankedSnapshotForDate).not.toHaveBeenCalled();
+  });
+
+  it('合法的特殊语言、topic 与 keyword 能通过校验', async () => {
+    upstreamMocks.fetchTrending.mockResolvedValue(cached([]));
+    upstreamMocks.searchRepos.mockResolvedValue(cached([]));
+
+    await expect(getDashboardData({ language: 'C++' })).resolves.toBeDefined();
+    await expect(getDashboardData({ language: 'Jupyter Notebook' })).resolves.toBeDefined();
+    await expect(getDashboardData({ topic: 'machine-learning' })).resolves.toBeDefined();
+    await expect(getDashboardData({ keyword: 'next.js' })).resolves.toBeDefined();
+  });
+
+  it('筛选参数长度边界：去除首尾空白后 64 字符通过、65 字符拒绝（P1-6c）', async () => {
+    upstreamMocks.fetchTrending.mockResolvedValue(cached([]));
+    upstreamMocks.searchRepos.mockResolvedValue(cached([]));
+
+    // 64 个字符恰好达到上限，前后空白不计入长度
+    await expect(
+      getDashboardData({ language: ` ${'a'.repeat(64)} ` }),
+    ).resolves.toBeDefined();
+    await expect(getDashboardData({ language: 'a'.repeat(65) })).rejects.toBeInstanceOf(
+      InvalidQueryError,
+    );
+    await expect(getDashboardData({ topic: 'a'.repeat(65) })).rejects.toBeInstanceOf(
+      InvalidQueryError,
+    );
+    await expect(getDashboardData({ keyword: 'a'.repeat(65) })).rejects.toBeInstanceOf(
+      InvalidQueryError,
+    );
+  });
+
+  it('筛选参数字符集边界：允许语言特殊符号与 keyword 路径符号，拒绝 topic 前导连字符等', async () => {
+    upstreamMocks.fetchTrending.mockResolvedValue(cached([]));
+    upstreamMocks.searchRepos.mockResolvedValue(cached([]));
+
+    await expect(getDashboardData({ language: 'Objective-C' })).resolves.toBeDefined();
+    await expect(getDashboardData({ language: 'C#' })).resolves.toBeDefined();
+    await expect(getDashboardData({ language: 'Café' })).resolves.toBeDefined();
+    await expect(
+      getDashboardData({ keyword: 'org/repo.name+1 #tag @user' }),
+    ).resolves.toBeDefined();
+    await expect(getDashboardData({ topic: 'Rust2024' })).resolves.toBeDefined();
+
+    await expect(getDashboardData({ topic: '-leading-dash' })).rejects.toBeInstanceOf(
+      InvalidQueryError,
+    );
+    await expect(getDashboardData({ keyword: 'bad"quote' })).rejects.toBeInstanceOf(
+      InvalidQueryError,
+    );
+    await expect(getDashboardData({ language: 'Go/TS' })).rejects.toBeInstanceOf(
+      InvalidQueryError,
+    );
   });
 });
 
@@ -607,6 +684,128 @@ describe('isSnapshotAuthorized 快照写入鉴权', () => {
       ),
     ).toEqual({ ok: true, reason: 'ok' });
   });
+
+  it('生产环境且非本地 Host 未配置令牌时失败关闭（P1-5）', () => {
+    const headers = new Headers({ host: 'github-pulse.example.workers.dev' });
+    expect(
+      isSnapshotAuthorized(headers, { env: { NEXTJS_ENV: 'production' } }),
+    ).toEqual({ ok: false, reason: 'missing-config-production' });
+    // 缺失 Host 时保守地视为非本地，同样失败关闭
+    expect(
+      isSnapshotAuthorized(new Headers(), { env: { NEXTJS_ENV: 'production' } }),
+    ).toEqual({ ok: false, reason: 'missing-config-production' });
+  });
+
+  it('生产环境但 Host 为本地地址时仍放行（本地预览/开发）', () => {
+    const env = { NEXTJS_ENV: 'production' };
+    expect(isSnapshotAuthorized(new Headers({ host: 'localhost:3000' }), { env })).toEqual({
+      ok: true,
+      reason: 'missing-config',
+    });
+    expect(isSnapshotAuthorized(new Headers({ host: '127.0.0.1:3000' }), { env })).toEqual({
+      ok: true,
+      reason: 'missing-config',
+    });
+    expect(isSnapshotAuthorized(new Headers({ host: '[::1]:3000' }), { env })).toEqual({
+      ok: true,
+      reason: 'missing-config',
+    });
+    expect(isSnapshotAuthorized(new Headers({ host: 'app.localhost:3000' }), { env })).toEqual({
+      ok: true,
+      reason: 'missing-config',
+    });
+    // Host 大小写与前后空白应归一化后再判断
+    expect(isSnapshotAuthorized(new Headers({ host: ' LOCALHOST:3000 ' }), { env })).toEqual({
+      ok: true,
+      reason: 'missing-config',
+    });
+    expect(isSnapshotAuthorized(new Headers({ host: '[::1]' }), { env })).toEqual({
+      ok: true,
+      reason: 'missing-config',
+    });
+  });
+
+  it('生产环境下伪造本地前缀或畸形 Host 时保守失败关闭（P1-5）', () => {
+    const env = { NEXTJS_ENV: 'production' };
+    const hosts = [
+      'localhost.evil.com',
+      '127.0.0.1.evil.com',
+      'app.localhost.evil.com',
+      'notlocalhost',
+      ':3000',
+      '   ',
+      'pulse.example.com:443.evil',
+    ];
+    for (const host of hosts) {
+      expect(isSnapshotAuthorized(new Headers({ host }), { env })).toEqual({
+        ok: false,
+        reason: 'missing-config-production',
+      });
+    }
+  });
+
+  it('非生产运行时未配置令牌时放行，不受非本地 Host 影响', () => {
+    expect(
+      isSnapshotAuthorized(new Headers({ host: 'example.com' }), { env: {} }),
+    ).toEqual({ ok: true, reason: 'missing-config' });
+  });
+
+  it('显式 ALLOW_INSECURE_SNAPSHOT=1 可在生产非本地 Host 下放行', () => {
+    expect(
+      isSnapshotAuthorized(new Headers({ host: 'pulse.example.com' }), {
+        env: { NEXTJS_ENV: 'production', ALLOW_INSECURE_SNAPSHOT: '1' },
+      }),
+    ).toEqual({ ok: true, reason: 'missing-config' });
+    // 只有严格等于 1 才生效，其它值不放开生产限制
+    expect(
+      isSnapshotAuthorized(new Headers({ host: 'pulse.example.com' }), {
+        env: { NEXTJS_ENV: 'production', ALLOW_INSECURE_SNAPSHOT: 'true' },
+      }),
+    ).toEqual({ ok: false, reason: 'missing-config-production' });
+    expect(
+      isSnapshotAuthorized(new Headers({ host: 'pulse.example.com' }), {
+        env: { NEXTJS_ENV: 'production', ALLOW_INSECURE_SNAPSHOT: '0' },
+      }),
+    ).toEqual({ ok: false, reason: 'missing-config-production' });
+  });
+
+  it('已配置令牌时生产请求仍走令牌校验，正确放行、错误拒绝', () => {
+    const env = { NEXTJS_ENV: 'production', SNAPSHOT_TOKEN: 'secret-token' };
+    const headers = new Headers({ host: 'pulse.example.com' });
+    expect(isSnapshotAuthorized(headers, { env })).toEqual({
+      ok: false,
+      reason: 'missing-token',
+    });
+    expect(
+      isSnapshotAuthorized(
+        new Headers({ host: 'pulse.example.com', authorization: 'Bearer wrong' }),
+        { env },
+      ),
+    ).toEqual({ ok: false, reason: 'invalid-token' });
+    expect(
+      isSnapshotAuthorized(
+        new Headers({ host: 'pulse.example.com', authorization: 'Bearer secret-token' }),
+        { env },
+      ),
+    ).toEqual({ ok: true, reason: 'ok' });
+  });
+});
+
+describe('getSecurityWarnings 健康检查配置告警 (P1-5)', () => {
+  it('未配置 SNAPSHOT_TOKEN 时返回可识别告警且不泄漏任何令牌值', () => {
+    const warnings = getSecurityWarnings({});
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0].code).toBe('SNAPSHOT_TOKEN_MISSING');
+    expect(warnings[0].message).toContain('SNAPSHOT_TOKEN');
+  });
+
+  it('已配置 SNAPSHOT_TOKEN 时无告警，且输出不包含令牌值', () => {
+    const token = 'super-secret-value';
+    const warnings = getSecurityWarnings({ SNAPSHOT_TOKEN: token });
+    expect(warnings).toEqual([]);
+    expect(JSON.stringify(warnings)).not.toContain(token);
+    expect(JSON.stringify(warnings)).not.toContain('super-secret-value');
+  });
 });
 
 describe('enrichMissingMetadata 快照后元数据补全', () => {
@@ -627,7 +826,13 @@ describe('enrichMissingMetadata 快照后元数据补全', () => {
 
     const result = await enrichMissingMetadata([incomplete, complete]);
 
-    expect(result).toEqual({ attempted: 1, succeeded: 1, failed: 0 });
+    expect(result).toEqual({
+      attempted: 1,
+      succeeded: 1,
+      failed: 0,
+      skipped: 0,
+      budgetExhausted: false,
+    });
     expect(upstreamMocks.fetchRepoDetail).toHaveBeenCalledTimes(1);
     expect(upstreamMocks.fetchRepoDetail).toHaveBeenCalledWith('a/alpha');
     expect(dbMocks.upsertRepos).toHaveBeenCalledWith([detail]);
@@ -642,7 +847,13 @@ describe('enrichMissingMetadata 快照后元数据补全', () => {
 
     const result = await enrichMissingMetadata([complete]);
 
-    expect(result).toEqual({ attempted: 0, succeeded: 0, failed: 0 });
+    expect(result).toEqual({
+      attempted: 0,
+      succeeded: 0,
+      failed: 0,
+      skipped: 0,
+      budgetExhausted: false,
+    });
     expect(upstreamMocks.fetchRepoDetail).not.toHaveBeenCalled();
     expect(dbMocks.upsertRepos).not.toHaveBeenCalled();
   });
@@ -657,7 +868,13 @@ describe('enrichMissingMetadata 快照后元数据补全', () => {
 
     const result = await enrichMissingMetadata(repos, 2);
 
-    expect(result).toEqual({ attempted: 2, succeeded: 2, failed: 0 });
+    expect(result).toEqual({
+      attempted: 2,
+      succeeded: 2,
+      failed: 0,
+      skipped: 3,
+      budgetExhausted: false,
+    });
     expect(upstreamMocks.fetchRepoDetail.mock.calls.map((call) => call[0])).toEqual([
       'o/repo-0',
       'o/repo-1',
@@ -680,7 +897,13 @@ describe('enrichMissingMetadata 快照后元数据补全', () => {
 
     const result = await enrichMissingMetadata(repos);
 
-    expect(result).toEqual({ attempted: 2, succeeded: 1, failed: 1 });
+    expect(result).toEqual({
+      attempted: 2,
+      succeeded: 1,
+      failed: 1,
+      skipped: 0,
+      budgetExhausted: false,
+    });
     expect(upstreamMocks.fetchRepoDetail).toHaveBeenCalledTimes(2);
   });
 
@@ -694,12 +917,191 @@ describe('enrichMissingMetadata 快照后元数据补全', () => {
 
     const result = await fetchAndPersistSnapshot('weekly');
 
-    expect(result.enriched).toEqual({ attempted: 2, succeeded: 0, failed: 2 });
+    expect(result.enriched).toEqual({
+      attempted: 2,
+      succeeded: 0,
+      failed: 2,
+      skipped: 0,
+      budgetExhausted: false,
+    });
     expect(dbMocks.recordSnapshots).toHaveBeenCalledTimes(1);
     // 顺序约束：快照数值必须先落库，补全只影响元数据
     const recordOrder = dbMocks.recordSnapshots.mock.invocationCallOrder[0];
     const firstDetailOrder = upstreamMocks.fetchRepoDetail.mock.invocationCallOrder[0];
     expect(recordOrder).toBeLessThan(firstDetailOrder);
+  });
+
+  it('默认单次上限为 10：候选更多时只发起 10 个请求，其余计入 skipped（P1-7）', async () => {
+    const repos = Array.from({ length: 12 }, (_, index) =>
+      makeRepo({ fullName: `o/repo-${index}` }),
+    );
+    upstreamMocks.fetchTrending.mockResolvedValue(
+      cached(repos.map((repo, index) => makeTrending(repo, 100 - index, index + 1))),
+    );
+    upstreamMocks.searchRepos.mockResolvedValue(cached([]));
+    upstreamMocks.fetchRepoDetail.mockImplementation(async (fullName: string) =>
+      cached(
+        makeRepo({
+          fullName,
+          createdAt: '2020-01-01T00:00:00Z',
+          pushedAt: '2024-01-01T00:00:00Z',
+        }),
+      ),
+    );
+
+    const result = await fetchAndPersistSnapshot('weekly');
+
+    expect(upstreamMocks.fetchRepoDetail).toHaveBeenCalledTimes(10);
+    expect(result.enriched).toEqual({
+      attempted: 10,
+      succeeded: 10,
+      failed: 0,
+      skipped: 2,
+      budgetExhausted: false,
+    });
+    // 补全上限不改变快照成功语义
+    expect(dbMocks.recordSnapshots).toHaveBeenCalledTimes(1);
+  });
+
+  it('并发上限生效，且部分失败/超时不会让快照失败（P1-7）', async () => {
+    const repos = Array.from({ length: 4 }, (_, index) =>
+      makeRepo({ fullName: `c/repo-${index}` }),
+    );
+    let active = 0;
+    let maxActive = 0;
+    upstreamMocks.fetchTrending.mockResolvedValue(
+      cached(repos.map((repo, index) => makeTrending(repo, 80 - index, index + 1))),
+    );
+    upstreamMocks.searchRepos.mockResolvedValue(cached([]));
+    upstreamMocks.fetchRepoDetail.mockImplementation(async (fullName: string) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      active -= 1;
+      if (fullName === 'c/repo-0') throw new Error('upstream timeout');
+      return cached(
+        makeRepo({
+          fullName,
+          createdAt: '2020-01-01T00:00:00Z',
+          pushedAt: '2024-01-01T00:00:00Z',
+        }),
+      );
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const result = await fetchAndPersistSnapshot('weekly');
+    warn.mockRestore();
+
+    expect(maxActive).toBeLessThanOrEqual(3);
+    expect(result.enriched).toEqual({
+      attempted: 4,
+      succeeded: 3,
+      failed: 1,
+      skipped: 0,
+      budgetExhausted: false,
+    });
+    expect(dbMocks.recordSnapshots).toHaveBeenCalledTimes(1);
+  });
+
+  it('补全受时间预算约束：耗尽后停止发起新请求并标记 budgetExhausted', async () => {
+    const repos = Array.from({ length: 5 }, (_, index) =>
+      makeRepo({ fullName: `b/repo-${index}` }),
+    );
+    let clock = 0;
+    upstreamMocks.fetchRepoDetail.mockImplementation(async (fullName: string) => {
+      // 模拟每次详情请求消耗 5 秒预算
+      clock += 5_000;
+      return cached(
+        makeRepo({
+          fullName,
+          createdAt: '2020-01-01T00:00:00Z',
+          pushedAt: '2024-01-01T00:00:00Z',
+        }),
+      );
+    });
+
+    const result = await enrichMissingMetadata(repos, 10, {
+      concurrency: 1,
+      timeBudgetMs: 8_000,
+      now: () => clock,
+    });
+
+    // 第一次 5s 后剩 3s 仍可发起第二次；第二次后 10s 超过 8s 预算，停止领取剩余 3 条
+    expect(result).toEqual({
+      attempted: 2,
+      succeeded: 2,
+      failed: 0,
+      skipped: 3,
+      budgetExhausted: true,
+    });
+  });
+
+  it('单请求超出剩余预算时计入 failed，快照仍成功返回', async () => {
+    const alpha = makeRepo({ fullName: 'a/alpha' });
+    const beta = makeRepo({ fullName: 'b/beta' });
+    upstreamMocks.fetchTrending.mockResolvedValue(
+      cached([makeTrending(alpha, 10, 2), makeTrending(beta, 90, 1)]),
+    );
+    upstreamMocks.searchRepos.mockResolvedValue(cached([]));
+    // 模拟上游请求挂起不返回：补全只能等待剩余预算超时
+    upstreamMocks.fetchRepoDetail.mockImplementation(() => new Promise(() => {}));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const result = await enrichMissingMetadata([alpha, beta], 10, {
+      concurrency: 1,
+      timeBudgetMs: 20,
+    });
+    warn.mockRestore();
+
+    expect(result.attempted).toBe(1);
+    expect(result.succeeded).toBe(0);
+    expect(result.failed).toBe(1);
+    expect(result.skipped).toBe(1);
+    expect(result.budgetExhausted).toBe(true);
+  });
+
+  it('重复 fullName 去重后只请求一次，skipped 不重复计数', async () => {
+    const duplicate = makeRepo({ fullName: 'd/same' });
+    const complete = makeRepo({
+      fullName: 'd/complete',
+      createdAt: '2020-01-01T00:00:00Z',
+      pushedAt: '2024-01-01T00:00:00Z',
+    });
+    upstreamMocks.fetchRepoDetail.mockResolvedValue(
+      cached(
+        makeRepo({
+          fullName: 'd/same',
+          createdAt: '2020-01-01T00:00:00Z',
+          pushedAt: '2024-01-01T00:00:00Z',
+        }),
+      ),
+    );
+
+    const result = await enrichMissingMetadata([duplicate, duplicate, complete]);
+
+    expect(result).toEqual({
+      attempted: 1,
+      succeeded: 1,
+      failed: 0,
+      skipped: 0,
+      budgetExhausted: false,
+    });
+    expect(upstreamMocks.fetchRepoDetail).toHaveBeenCalledTimes(1);
+  });
+
+  it('limit=0 时不发起请求，所有符合条件仓库计入 skipped 且不算预算耗尽', async () => {
+    const repos = [makeRepo({ fullName: 'z/a' }), makeRepo({ fullName: 'z/b' })];
+
+    const result = await enrichMissingMetadata(repos, 0);
+
+    expect(result).toEqual({
+      attempted: 0,
+      succeeded: 0,
+      failed: 0,
+      skipped: 2,
+      budgetExhausted: false,
+    });
+    expect(upstreamMocks.fetchRepoDetail).not.toHaveBeenCalled();
   });
 });
 

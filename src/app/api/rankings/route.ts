@@ -1,7 +1,9 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { DEFAULT_EDGE_TTL_SECONDS, HISTORY_EDGE_TTL_SECONDS, withEdgeCache } from '@/lib/edge-cache';
+import { enforceRateLimit } from '@/lib/rate-limit';
 import {
+  MAX_FILTER_LENGTH,
   SnapshotDateNotFoundError,
   getDashboardData,
   getHistoricalDashboardData,
@@ -21,8 +23,11 @@ const windowSchema = z.enum(['daily', 'weekly', 'monthly', 'all']);
 /** 合法维度；与 DIMENSIONS 保持同源（此处重复声明是为了拿到字面量类型） */
 const dimensionSchema = z.enum(['star-delta', 'new-repos', 'language', 'topic', 'owner']);
 
-/** 文本筛选参数：去除首尾空白，空串视为未提供 */
-const textSchema = z.string().trim().min(1).max(128);
+/**
+ * 文本筛选参数：去除首尾空白，空串视为未提供。
+ * 长度上限与 service 层共用 MAX_FILTER_LENGTH，字符集由 service 统一校验并映射 400。
+ */
+const textSchema = z.string().trim().min(1).max(MAX_FILTER_LENGTH);
 
 /**
  * limit 校验：
@@ -60,6 +65,11 @@ function badRequest(message: string): NextResponse {
  * 响应头 `x-edge-cache: HIT|MISS` 可用于确认命中情况。
  */
 export async function GET(request: Request): Promise<Response> {
+  // 限流必须在边缘缓存与业务逻辑之前：被拒绝的请求不应命中/写入边缘缓存，
+  // 更不能读取 D1 或触发上游请求（P1-6a）。计数是 per-isolate 尽力而为，见 rate-limit.ts。
+  const limited = enforceRateLimit(request.headers);
+  if (limited) return limited;
+
   // 历史查询的缓存键天然包含 date 查询参数，无需额外拼接；
   // 但 TTL 需要按「是否历史」区分，所以在进入缓存层之前先看一眼 date 是否存在。
   const { searchParams } = new URL(request.url);
@@ -96,7 +106,7 @@ async function computeRankings(request: Request): Promise<NextResponse> {
     ['keyword', keywordParam],
   ] as const) {
     if (value != null && !textSchema.safeParse(value).success) {
-      return badRequest(`非法 ${name}：长度必须在 1 到 128 个字符之间`);
+      return badRequest(`非法 ${name}：长度必须在 1 到 ${MAX_FILTER_LENGTH} 个字符之间`);
     }
   }
 

@@ -1,6 +1,6 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { RepoRecord } from '../types';
-import { setDbDriver } from './driver';
+import { setDbDriver, type DbDriver } from './driver';
 import {
   computeUniverseDeltas,
   getDbStats,
@@ -22,6 +22,7 @@ import {
   recordSnapshots,
   recordUniverseSnapshots,
   replaceDeltaRanks,
+  resetHttpCachePruneThrottle,
   upsertRepos,
   writeHttpCache,
 } from './index';
@@ -183,6 +184,74 @@ describe('http_cache 维护', () => {
     expect(stats.cacheLive).toBeGreaterThan(0);
     expect(stats.cacheExpired).toBeGreaterThan(0);
     expect(stats.lastSnapshotDate).toBeNull();
+  });
+
+  it('writeHttpCache 写路径按节流自动清理过期超过保留期的行，保留期内过期行不删', async () => {
+    // 重置节流状态，保证本次第一次写入一定触发自动清理
+    resetHttpCachePruneThrottle();
+
+    // 8 天前过期的行：写入后自动清理（保留期 7 天）立刻将其删除
+    await writeHttpCache('auto:ancient', { v: 1 }, -8 * DAY);
+    expect(await readHttpCache('auto:ancient')).toBeNull();
+
+    // 同一小时内再次写入不会重复触发清理：过期 8 天的行先保留（留给显式 Cron 清理）
+    await writeHttpCache('auto:ancient-throttled', { v: 2 }, -8 * DAY);
+    expect(await readHttpCache('auto:ancient-throttled')).not.toBeNull();
+
+    // 刚过期但在 7 天保留期内的行必须保留，用于上游失败时 stale 兜底
+    await writeHttpCache('auto:recent', { v: 3 }, -60 * 60 * 1000);
+    expect(await readHttpCache('auto:recent')).not.toBeNull();
+  });
+
+  it('超过一小时节流间隔后再次写入会重新触发自动清理', async () => {
+    const base = Date.parse('2026-01-01T00:00:00Z');
+    vi.useFakeTimers();
+    vi.setSystemTime(base);
+    try {
+      resetHttpCachePruneThrottle();
+      // 第一次写入触发清理（节流窗口开始）
+      await writeHttpCache('auto:hour-start', { v: 1 }, 60_000);
+      // 同一小时内写入的 8 天前过期行会被节流保留
+      await writeHttpCache('auto:throttled', { v: 2 }, -8 * DAY);
+      expect(await readHttpCache('auto:throttled')).not.toBeNull();
+
+      // 超过 1 小时后再次写入，重新触发清理并删除上一条过期行
+      vi.setSystemTime(base + 60 * 60 * 1000 + 1);
+      await writeHttpCache('auto:hour-next', { v: 3 }, 60_000);
+      expect(await readHttpCache('auto:throttled')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      resetHttpCachePruneThrottle();
+    }
+  });
+
+  it('自动清理失败只告警，不影响本次缓存写入成功', async () => {
+    resetHttpCachePruneThrottle();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // 包装真实 SQLite 驱动：只让清理语句失败，其余读写照常执行
+    const failingDriver: DbDriver = {
+      all: (sql, params) => sqlite.all(sql, params),
+      first: (sql, params) => sqlite.first(sql, params),
+      batch: (statements) => sqlite.batch(statements),
+      run: async (sql, params) => {
+        if (sql.includes('DELETE FROM http_cache')) {
+          throw new Error('delete failed');
+        }
+        return sqlite.run(sql, params);
+      },
+    };
+    setDbDriver(failingDriver);
+    let warned = false;
+    try {
+      await writeHttpCache('auto:fail', { v: 4 }, 60_000);
+      warned = warn.mock.calls.some(([message]) => String(message).includes('自动清理'));
+      expect(await readHttpCache('auto:fail')).not.toBeNull();
+    } finally {
+      setDbDriver(sqlite);
+      resetHttpCachePruneThrottle();
+      warn.mockRestore();
+    }
+    expect(warned).toBe(true);
   });
 });
 

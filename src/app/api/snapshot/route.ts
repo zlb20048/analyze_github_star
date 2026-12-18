@@ -53,6 +53,14 @@ export async function POST(request: Request): Promise<NextResponse> {
   const auth = isSnapshotAuthorized(request.headers);
   if (!auth.ok) {
     console.warn(`[api/snapshot] 快照写入鉴权失败：${auth.reason}`);
+    // 生产/非本地 Host 未配置令牌属于服务端配置缺失，用 503 提示暂不可用；
+    // 已配置令牌但请求令牌缺失/错误才是调用方鉴权失败（401）。
+    if (auth.reason === 'missing-config-production') {
+      return NextResponse.json(
+        { error: '快照写入已禁用：未配置 SNAPSHOT_TOKEN' },
+        { status: 503 },
+      );
+    }
     return NextResponse.json(
       { error: '未授权：缺少或错误的快照令牌' },
       { status: 401 },
@@ -61,7 +69,7 @@ export async function POST(request: Request): Promise<NextResponse> {
   if (auth.reason === 'missing-config' && !warnedMissingSnapshotToken) {
     warnedMissingSnapshotToken = true;
     console.warn(
-      '[api/snapshot] 快照写入未配置 SNAPSHOT_TOKEN，当前放行（仅适用于本地开发）',
+      '[api/snapshot] 快照写入未配置 SNAPSHOT_TOKEN，当前放行（仅适用于本地开发或显式 ALLOW_INSECURE_SNAPSHOT=1）',
     );
   }
 

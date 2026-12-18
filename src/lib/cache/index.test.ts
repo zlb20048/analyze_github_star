@@ -16,7 +16,12 @@ vi.mock('../db', () => ({
   writeHttpCache: dbMocks.writeHttpCache,
 }));
 
-import { clearMemoryCache, withCache } from './index';
+import {
+  MEMORY_CACHE_MAX_ENTRIES,
+  clearMemoryCache,
+  getMemoryCacheSize,
+  withCache,
+} from './index';
 
 beforeEach(() => {
   clearMemoryCache();
@@ -76,5 +81,73 @@ describe('withCache 并发去重 (P1-2)', () => {
 
     expect(result.stale).toBe(false);
     expect(result.value).toEqual({ v: 'ok' });
+  });
+});
+
+describe('withCache 内存缓存 LRU 与 TTL 上限（P1-6b）', () => {
+  it('超过最大条目数时按 LRU 淘汰最久未使用条目，命中会刷新顺序', async () => {
+    dbMocks.readHttpCache.mockResolvedValue(null);
+    const loader = vi.fn(async (key: string) => ({ key }));
+
+    // 写满上限：k0 是最久未使用的条目
+    for (let i = 0; i < MEMORY_CACHE_MAX_ENTRIES; i += 1) {
+      await withCache(`lru:${i}`, 60_000, () => loader(`lru:${i}`));
+    }
+    expect(getMemoryCacheSize()).toBe(MEMORY_CACHE_MAX_ENTRIES);
+
+    // 命中 k0 应把它刷新为最近使用
+    await withCache('lru:0', 60_000, () => loader('lru:0'));
+    const callsAfterHit = loader.mock.calls.length;
+
+    // 再写入一个新 key：应淘汰当前最久未使用的 lru:1 而不是 lru:0
+    await withCache('lru:new', 60_000, () => loader('lru:new'));
+    expect(getMemoryCacheSize()).toBe(MEMORY_CACHE_MAX_ENTRIES);
+    expect(loader.mock.calls.length).toBe(callsAfterHit + 1);
+
+    // lru:0 仍在缓存：直接命中，不再调用 loader
+    await withCache('lru:0', 60_000, () => loader('lru:0'));
+    expect(loader.mock.calls.length).toBe(callsAfterHit + 1);
+
+    // lru:1 已被淘汰：需要重新走 loader
+    await withCache('lru:1', 60_000, () => loader('lru:1'));
+    expect(loader.mock.calls.length).toBe(callsAfterHit + 2);
+  });
+
+  it('读取到过期条目时从容量中淘汰，但仍能作为本次上游失败的 stale 兜底', async () => {
+    const loader = vi
+      .fn()
+      .mockResolvedValueOnce({ v: 'old' })
+      .mockRejectedValueOnce(new Error('upstream down'));
+
+    await withCache('ttl:read', 10, loader);
+    expect(getMemoryCacheSize()).toBe(1);
+
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now() + 1000);
+    const stale = await withCache('ttl:read', 10, loader);
+    vi.useRealTimers();
+
+    expect(stale.stale).toBe(true);
+    expect(stale.value).toEqual({ v: 'old' });
+    // 过期条目已被淘汰，不再占用缓存容量
+    expect(getMemoryCacheSize()).toBe(0);
+  });
+
+  it('写入新条目时清理已过期条目，避免过期项挤占有效容量', async () => {
+    const base = Date.now();
+    vi.useFakeTimers();
+    vi.setSystemTime(base);
+
+    await withCache('ttl:expired', 10, async () => ({ v: 1 }));
+    vi.setSystemTime(base + 1000);
+    await withCache('ttl:fresh', 60_000, async () => ({ v: 2 }));
+
+    vi.useRealTimers();
+
+    expect(getMemoryCacheSize()).toBe(1);
+    // 过期条目已被清理，重新读取会触发 loader 而不是持续占用容量
+    const loader = vi.fn(async () => ({ v: 3 }));
+    await withCache('ttl:expired', 60_000, loader);
+    expect(loader).toHaveBeenCalledTimes(1);
   });
 });

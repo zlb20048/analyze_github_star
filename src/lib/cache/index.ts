@@ -17,6 +17,15 @@ interface MemoryEntry {
   expiresAt: number;
 }
 
+/**
+ * 进程内缓存最大条目数（P1-6b）。
+ *
+ * 查询条件（尤其是 Search 查询串）会生成大量不同 key，无上限 Map 会随流量
+ * 持续膨胀；限制为 256 条后，极端情况下旧 key 会被淘汰并回落到 D1 `http_cache`，
+ * 只影响命中率，不影响正确性。
+ */
+export const MEMORY_CACHE_MAX_ENTRIES = 256;
+
 const memory = new Map<string, MemoryEntry>();
 /**
  * 同一 key 的并发请求只打一次上游，避免缓存击穿。
@@ -30,6 +39,40 @@ const inflight = new Map<string, Promise<CachedResult<unknown>>>();
 export function clearMemoryCache(): void {
   memory.clear();
   inflight.clear();
+}
+
+/** 当前进程内缓存条目数（测试与诊断用） */
+export function getMemoryCacheSize(): number {
+  return memory.size;
+}
+
+/**
+ * 删除所有已过期条目。
+ *
+ * 过期条目已经没有命中价值（只会占容量），在一次写入时顺带清理即可；
+ * 256 条上限下全表扫描成本可忽略。
+ */
+function pruneExpiredMemoryEntries(now: number): void {
+  for (const [key, entry] of memory) {
+    if (entry.expiresAt <= now) memory.delete(key);
+  }
+}
+
+/**
+ * 写入内存缓存并维护 LRU 上限。
+ *
+ * Map 的迭代顺序就是插入顺序：命中或写入时先 delete 再 set 把 key 移到尾部，
+ * 超限时从头部淘汰最久未使用的条目。先清理过期项，避免已过期条目挤占有效容量。
+ */
+function setMemoryEntry(key: string, entry: MemoryEntry, now: number): void {
+  if (memory.has(key)) memory.delete(key);
+  memory.set(key, entry);
+  pruneExpiredMemoryEntries(now);
+  while (memory.size > MEMORY_CACHE_MAX_ENTRIES) {
+    const oldest = memory.keys().next().value;
+    if (oldest === undefined) break;
+    memory.delete(oldest);
+  }
 }
 
 /**
@@ -47,8 +90,14 @@ export async function withCache<T>(
 
   const mem = memory.get(key);
   if (mem && mem.expiresAt > now) {
+    // 命中即刷新 LRU 顺序：delete + set 把条目移到 Map 尾部
+    memory.delete(key);
+    memory.set(key, mem);
     return { value: mem.value as T, stale: false, fetchedAt: mem.fetchedAt };
   }
+  // 读取到过期条目时按需淘汰，释放容量；但局部变量 mem 仍保留其值，
+  // 下方 loader 失败时继续作为 stale 兜底（等价于原来的「过期但可用」语义）。
+  if (mem) memory.delete(key);
 
   const persisted = await readHttpCache(key);
   const persistedFresh = persisted ? new Date(persisted.expiresAt).getTime() > now : false;
@@ -58,7 +107,7 @@ export async function withCache<T>(
       fetchedAt: persisted.fetchedAt,
       expiresAt: new Date(persisted.expiresAt).getTime(),
     };
-    memory.set(key, entry);
+    setMemoryEntry(key, entry, now);
     return { value: entry.value as T, stale: false, fetchedAt: entry.fetchedAt };
   }
 
@@ -74,7 +123,7 @@ export async function withCache<T>(
       const value = await loader();
       const fetchedAt = new Date().toISOString();
       const entry: MemoryEntry = { value, fetchedAt, expiresAt: now + ttlMs };
-      memory.set(key, entry);
+      setMemoryEntry(key, entry, now);
       try {
         await writeHttpCache(key, value, ttlMs);
       } catch (cacheError) {
@@ -85,8 +134,10 @@ export async function withCache<T>(
       return { value, stale: false, fetchedAt };
     } catch (error) {
       // 降级：内存或 SQLite 中的旧数据优先于抛出错误。
+      // 这里用开头捕获的 mem（可能刚刚因过期被淘汰）而不是 memory.get(key)，
+      // 保证过期条目在释放容量后仍能在本次失败中作为 stale 兜底。
       // 这段逻辑必须放在去重 Promise 内部，保证所有并发等待方拿到一致的 stale 结果。
-      const fallback = memory.get(key) ?? (persisted
+      const fallback = mem ?? (persisted
         ? { value: persisted.payload, fetchedAt: persisted.fetchedAt, expiresAt: 0 }
         : undefined);
       if (fallback) {

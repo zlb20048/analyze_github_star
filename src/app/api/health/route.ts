@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getDbStats, getDeltaRanksStats } from '@/lib/db';
+import { getSecurityWarnings } from '@/lib/rankings/service';
 
 /**
  * 使用 Node 运行时：健康检查要真正触碰 D1 绑定
@@ -17,7 +18,8 @@ export const dynamic = 'force-dynamic';
  * 一个纯只读的 JSON 端点既能被 Uptime 探针调用，也能人工 curl。
  *
  * 约定：
- * - 200 `{ ok: true, ... }`：数据库可读；
+ * - 200 `{ ok: true, checkedAt, db, warnings }`：数据库可读；
+ *   `warnings` 暴露部署配置告警（如未配置 SNAPSHOT_TOKEN），只含状态文案不含密钥值（P1-5）；
  * - 503 `{ ok: false, error }`：数据库不可读（绑定缺失、建表失败、D1 故障）。
  *   探针只需看状态码，不需要解析内容。
  */
@@ -31,6 +33,8 @@ export async function GET(): Promise<NextResponse> {
       // deltaRanks 反映追踪池预计算是否在正常产出：latestDate 落后说明每日刷新断了，
       // rows=0 说明还没有任何窗口完成过预计算
       db: { ...db, deltaRanks },
+      // 配置告警不依赖数据库内容，但只在 200 健康响应里返回，避免探针把告警误当成故障
+      warnings: getSecurityWarnings(),
     });
   } catch (error) {
     console.error('[api/health] 数据库探测失败：', error);

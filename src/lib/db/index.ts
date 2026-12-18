@@ -504,7 +504,36 @@ export async function getDbStats(): Promise<DbStats> {
   };
 }
 
-/** 写入/覆盖缓存条目 */
+/**
+ * 写路径自动清理过期 http_cache 的最小间隔（毫秒）。
+ * 1 小时一次足以限制表增长，又不会让每次缓存写入都多打一条 D1 DELETE；
+ * 真正的每日兜底仍由 Cron `prune=1` 负责。
+ */
+const AUTO_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+/** 上一次自动清理的时间戳；0 表示当前 isolate 从未执行过 */
+let lastAutoPruneAt = 0;
+
+/** 重置自动清理节流状态（仅供单测验证写路径自动淘汰，避免用例受执行顺序影响） */
+export function resetHttpCachePruneThrottle(): void {
+  lastAutoPruneAt = 0;
+}
+
+/**
+ * 按节流间隔自动清理过期超过保留期的缓存行。
+ *
+ * 失败只告警：缓存清理是维护动作，不能因为 DELETE 失败让本次缓存写入或上游结果失败。
+ */
+async function maybeAutoPruneHttpCache(nowMs: number): Promise<void> {
+  if (nowMs - lastAutoPruneAt < AUTO_PRUNE_INTERVAL_MS) return;
+  lastAutoPruneAt = nowMs;
+  try {
+    await pruneHttpCache();
+  } catch (error) {
+    console.warn('[db] 自动清理过期 http_cache 失败：', error);
+  }
+}
+
+/** 写入/覆盖缓存条目；成功后按小时节流顺带清理保留期外的过期行 */
 export async function writeHttpCache(key: string, payload: unknown, ttlMs: number): Promise<void> {
   const database = await ensureSchema();
   const now = new Date();
@@ -518,6 +547,8 @@ export async function writeHttpCache(key: string, payload: unknown, ttlMs: numbe
        expires_at = excluded.expires_at`,
     [key, JSON.stringify(payload), now.toISOString(), expires.toISOString()],
   );
+  // 写路径兜底清理：本地开发不跑 Cron 时也能让过期缓存不再无限累积（P1-6b）
+  await maybeAutoPruneHttpCache(now.getTime());
 }
 
 /**

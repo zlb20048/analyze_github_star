@@ -1,0 +1,3 @@
+schema: spec-driven
+created: 2026-12-18
+goal: 修复快照鉴权生产 fail-open、公共接口无限流与缓存无上限、快照补全请求过多等 P1 安全与稳定性缺陷

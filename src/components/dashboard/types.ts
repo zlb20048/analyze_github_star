@@ -91,8 +91,15 @@ export interface SnapshotResponse {
    * 快照成功后的元数据补全统计（可选）。
    * 后端只把 `createdAt`/`pushedAt` 等缺失字段的补全当作附属步骤，
    * 失败不影响快照成功语义，因此它只用于 toast 文案，不参与成功判定。
+   * `skipped` 与 `budgetExhausted` 为 P1-7 新增的可选字段：旧服务端不返回时要保持兼容。
    */
-  enriched?: { attempted: number; succeeded: number; failed: number };
+  enriched?: {
+    attempted: number;
+    succeeded: number;
+    failed: number;
+    skipped?: number;
+    budgetExhausted?: boolean;
+  };
 }
 
 /** 页面中统一的异步请求状态 */

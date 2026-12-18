@@ -176,14 +176,30 @@ export async function getRepo(fullName: string): Promise<RepoRecord | null> {
 
 /**
  * 记录某天的快照与榜单名次。
- * 同一天重复调用是幂等的（覆盖），符合「每日一条」的快照语义。
+ *
+ * 幂等语义分两张表：
+ * - `ranks` 是某一 `(date, window)` 的完整榜单：重跑时必须先删除同日同窗口的旧行再写入，
+ *   否则候选池缩小后上一轮的多余名次会残留，污染历史视图与 `rankDelta`；
+ *   本次为空榜单时同样删除旧行，保证「空结果」也是可信的当日事实。
+ * - `snapshots` 按 `(full_name, date)` upsert 覆盖，**不随重跑删除**：它是跨窗口共享的
+ *   当日事实，`computeDelta`、追踪池预计算和历史榜单 join 都依赖它，删除会破坏其他
+ *   窗口与后续日期的差值基准。
+ *
+ * 原子性评估与失败窗口（P1-2 复核）：
+ * - 单次快照最多 100 仓 = 1 条 DELETE + 200 条 INSERT，超过 `runBatched` 的单批 50
+ *   条上限，只能在多个 batch 中执行；D1 的 `batch()` 只在单批内原子，跨批不是事务。
+ * - 改用「先写临时表再切换」同样需要多条 DDL/DML，且 D1 下没有带来真正的原子切换，
+ *   反而增加二阶段清理复杂度，因此不采用。
+ * - 已知失败窗口：若中途某批失败，DELETE 与前面已执行的 INSERT 已生效，`ranks` 会停在
+ *   部分名次（可能同时存在旧榜被清掉但新榜不完整），`snapshots` 也只有部分仓库被写入。
+ *   由于本函数整体是幂等的（重跑会再次 DELETE 并 upsert 全部行），同一天重试即可收敛；
+ *   失败到重试之间历史视图与 `rankDelta` 可能读到不完整的当日名次，这是已知取舍。
  */
 export async function recordSnapshots(
   date: string,
   window: TimeWindow,
   entries: Array<{ fullName: string; stars: number; forks: number; issues: number; rank: number }>,
 ): Promise<void> {
-  if (entries.length === 0) return;
   const database = await ensureSchema();
 
   const snapSql = `
@@ -200,7 +216,10 @@ export async function recordSnapshots(
     ON CONFLICT(date, window, full_name) DO UPDATE SET rank = excluded.rank
   `;
 
-  const statements: DbStatement[] = [];
+  // 删除与插入放进同一次 runBatched，删除必须是第一条语句；同一批块内由驱动事务保证原子。
+  const statements: DbStatement[] = [
+    { sql: 'DELETE FROM ranks WHERE date = ? AND window = ?', params: [date, window] },
+  ];
   for (const entry of entries) {
     statements.push({ sql: snapSql, params: [entry.fullName, date, entry.stars, entry.forks, entry.issues] });
     statements.push({ sql: rankSql, params: [date, window, entry.fullName, entry.rank] });

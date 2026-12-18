@@ -38,6 +38,19 @@ export function todayUtc(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
+/**
+ * 把 `YYYY-MM-DD` 日期沿 UTC 平移指定天数（正数向后、负数向前）。
+ *
+ * 独立于 `daysAgo` 的意义：历史榜单需要以「快照日期」而不是「今天」为锚点
+ * 计算窗口起点，因此统一用「日期字符串 + 偏移」表达，避免调用方各自 new Date。
+ * 非法日期原样返回，保证脏数据不会产生 Invalid Date 字符串。
+ */
+export function shiftDate(date: string, days: number): string {
+  const parsed = Date.parse(`${date}T00:00:00Z`);
+  if (!Number.isFinite(parsed)) return date;
+  return new Date(parsed + days * 86_400_000).toISOString().slice(0, 10);
+}
+
 /** 判断字符串是否为合法时间窗口 */
 export function isTimeWindow(value: string | undefined | null): value is TimeWindow {
   return !!value && (TIME_WINDOWS as string[]).includes(value);

@@ -18,6 +18,7 @@ import { AggregateTable } from './AggregateTable';
 import { RepoDrawer } from './RepoDrawer';
 import { EmptyState, ErrorState, SkeletonBoard } from './States';
 import { ToastStack, type ToastMessage } from './Toast';
+import { shouldShowRankDelta } from './rank-column';
 import type { RankingsResponse, RepoDetailResponse, SnapshotResponse } from './types';
 import { HistoryIcon, AlertIcon } from '@/components/ui/icons';
 
@@ -608,9 +609,20 @@ export function DashboardView() {
     [updateParams],
   );
 
-  // 历史快照契约里 rankDelta 恒为 null；表格的 null 语义是「新上榜」，
-  // 在历史视图会误报，因此直接隐藏该列。
-  const showRankDelta = !isHistorical && dimension === 'star-delta' && timeWindow !== 'all';
+  const activeFilters = hasActiveFilters(filters);
+
+  // 名次变化列是否展示：后端显式 rankDeltaAvailable + 前端 hasActiveFilters 共同决定；
+  // 不适用时整列隐藏，避免把 rankDelta=null（不适用）误渲染为「新上榜」（P1-8 / P2-17）。
+  const showRankDelta = shouldShowRankDelta({
+    isHistorical,
+    hasActiveFilters: activeFilters,
+    dimension,
+    timeWindow,
+    rankDeltaAvailable: data?.rankDeltaAvailable,
+    // 传入当前渲染响应所属窗口/维度：切换参数后新响应到达前旧数据不匹配会被隐藏
+    responseWindow: data?.window,
+    responseDimension: data?.dimension,
+  });
 
   /**
    * 「全部时间」+ 「新星仓库」是一对没有意义的组合：
@@ -635,8 +647,6 @@ export function DashboardView() {
     }
     updateParams({ dimension: nextDimension === 'star-delta' ? undefined : nextDimension });
   };
-  const activeFilters = hasActiveFilters(filters);
-
   // 所有维度的 data.items 都已由后端按 limit 截断；new-repos 维度的 items
   // 本身就是「按窗口创建时间筛出的新仓库榜」，直接使用即可。
   // 之前这里对 new-repos 渲染 data.newRepos 全量，绕过了 limit（P2-9）。
@@ -809,7 +819,12 @@ export function DashboardView() {
           ) : (
             <>
               <ChartsGrid
-                data={{ ...data, items: tableItems.length > 0 ? tableItems : data.items }}
+                data={{
+                  ...data,
+                  // 兼容旧服务端缺省：图表不消费该字段，补默认值即可满足 DashboardData 类型
+                  rankDeltaAvailable: data.rankDeltaAvailable ?? false,
+                  items: tableItems.length > 0 ? tableItems : data.items,
+                }}
                 trendPoints={trendPoints}
                 trendRepoName={topRepoFullName}
                 onOpenDetail={openDetail}

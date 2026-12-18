@@ -175,6 +175,7 @@ test.describe('追踪池增量说明', () => {
           coverageDays: 30,
           historical: false,
           snapshotDate: null,
+          rankDeltaAvailable: true,
           sources: { trending: true, search: true, snapshots: 0 },
           total: 1,
           limit: 20,

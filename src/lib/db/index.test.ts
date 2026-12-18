@@ -7,6 +7,9 @@ import {
   getDeltaRanksStats,
   getLatestDeltaRanks,
   getRankedSnapshotForDate,
+  getRankAt,
+  getSnapshotAt,
+  getRanksAt,
   getRanksDates,
   getRepo,
   getRepos,
@@ -383,6 +386,61 @@ describe('delta_ranks 预计算与保留', () => {
     const stats = await getDbStats();
     // old 只剩 10 天前那条；candidate 因不在追踪池名单中，200 天前的快照保留
     expect(stats.snapshots).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe('recordSnapshots 同日重跑替换 ranks（P1-2）', () => {
+  it('同日同窗口重跑条目减少时，旧 ranks 行被清除且其他窗口/日期不受影响', async () => {
+    const date = '2033-04-01';
+    // 干扰数据：同一天另一个窗口、另一天的同窗口，重跑后都必须保留
+    await recordSnapshots(date, 'daily', [
+      { fullName: 'rr/daily-only', stars: 10, forks: 1, issues: 1, rank: 1 },
+    ]);
+    await recordSnapshots('2033-03-31', 'weekly', [
+      { fullName: 'rr/prev-day', stars: 20, forks: 2, issues: 2, rank: 1 },
+    ]);
+
+    // 第一次写入 3 条 weekly 名次
+    await recordSnapshots(date, 'weekly', [
+      { fullName: 'rr/alpha', stars: 300, forks: 30, issues: 3, rank: 1 },
+      { fullName: 'rr/beta', stars: 200, forks: 20, issues: 2, rank: 2 },
+      { fullName: 'rr/gamma', stars: 100, forks: 10, issues: 1, rank: 3 },
+    ]);
+
+    // 同日重跑只剩 1 条（同时更新其 star 数值）
+    await recordSnapshots(date, 'weekly', [
+      { fullName: 'rr/beta', stars: 250, forks: 25, issues: 5, rank: 1 },
+    ]);
+
+    const rows = await getRankedSnapshotForDate('weekly', date);
+    expect(rows).toEqual([
+      { fullName: 'rr/beta', rank: 1, stars: 250, forks: 25, issues: 5 },
+    ]);
+    // 被移除的旧仓库不再有新名次（snapshots 行仍保留，但 ranks 行已删除）
+    expect(await getRankAt('rr/alpha', 'weekly', date)).toBeNull();
+    expect((await getRanksAt('weekly', date)).size).toBe(1);
+    // 其他窗口、其他日期不受影响
+    expect((await getRanksAt('daily', date)).get('rr/daily-only')).toBe(1);
+    expect((await getRanksAt('weekly', '2033-03-31')).get('rr/prev-day')).toBe(1);
+  });
+
+  it('同日同窗口重跑为空榜单时清空旧 ranks，且不删除 snapshots 历史', async () => {
+    const date = '2033-04-02';
+    await recordSnapshots(date, 'weekly', [
+      { fullName: 'rr/only', stars: 500, forks: 50, issues: 5, rank: 1 },
+    ]);
+
+    await recordSnapshots(date, 'weekly', []);
+
+    expect(await getRanksAt('weekly', date)).toEqual(new Map());
+    expect(await getRankedSnapshotForDate('weekly', date)).toEqual([]);
+    // snapshots 是跨窗口共享的当日事实，重跑 ranks 不能删除它
+    expect(await getSnapshotAt('rr/only', date)).toEqual({
+      date,
+      stars: 500,
+      forks: 50,
+      issues: 5,
+    });
   });
 });
 

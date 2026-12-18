@@ -38,7 +38,7 @@ npm run dev
 # 4. 本地跑真实 Worker 运行时（构建 OpenNext 产物 + wrangler dev，含本地 D1）
 npm run preview
 
-# 5. 单元测试（增量计算、聚合、图表数据转换）
+# 5. 单元测试（增量计算、聚合、图表数据转换、快照名次一致性与名次变化列展示条件）
 npm test
 
 # 6. 端到端冒烟（首屏出数据、切窗口、筛选、详情抽屉、历史快照视图）
@@ -84,7 +84,7 @@ delta_ranks (date, window, full_name, delta, stars, PRIMARY KEY(date, window, fu
 http_cache (key PK, payload, fetched_at, expires_at)
 ```
 
-同一天重复写入只会覆盖当天记录（幂等），`ranks` 用于计算 `rankDelta`（名次涨跌），`delta_ranks` 保存追踪池按日预计算的各窗口增量榜（请求时只读这张小表，不做全表扫描）。
+同一天重复写入只会覆盖当天记录（幂等）；`ranks` 以 `(date, window)` 为单位整榜替换（先删后写，候选池缩小不残留旧名次），用于计算 `rankDelta`（名次涨跌）；`snapshots` 跨窗口共享、不随重跑删除。写入 `ranks` 的名次与实时榜单使用同一套增量计算与排序口径：写前把本次当前值作为当天快照点合并进历史，使写前计算与写入后实时查询等价（daily 仅有昨天一个点时也不会回退 Trending）；`universe=1` 时先刷新追踪池（覆盖当天 `delta_ranks`）再写快照名次，因此同一数据下两者顺序一致。单次快照语句按 50 条分块跨多个 batch，跨 batch 非原子：中途失败会留下部分当日名次与部分快照，重跑同日会幂等覆盖收敛。`delta_ranks` 保存追踪池按日预计算的各窗口增量榜（请求时只读这张小表，不做全表扫描）。
 
 表结构由 `src/lib/db/driver.ts` 的 `SCHEMA_STATEMENTS` 在**首次访问时自动创建**（`CREATE TABLE IF NOT EXISTS`），不需要手动执行迁移；本地删除 `.wrangler/` 目录即清空本地库。
 
@@ -94,10 +94,10 @@ http_cache (key PK, payload, fetched_at, expires_at)
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/rankings` | 榜单主接口。参数：`window=daily\|weekly\|monthly\|all`（默认 `weekly`）、`dimension=star-delta\|new-repos\|language\|topic\|owner`（默认 `star-delta`）、`language`、`topic`、`keyword`、`limit`（默认 20，收敛到 1–50）、`date=YYYY-MM-DD`（历史快照）。返回 `DashboardData` + `total` / `limit` / `windowLabel` / `deltaSource` / `deltaSources`。非法 `window` / `dimension` / `date` 返回 400；`date` 合法但当天没有快照返回 404。`degraded`（`boolean`）为 `true` 表示 Trending 与 Search 两条上游全部失败，此时 `updatedAt` 为空字符串；与 `stale`（是否用了过期缓存）是两个独立字段。带 `date` 时响应中 `historical: true`、`snapshotDate` 为该日、所有 `delta` 为 `null`（历史快照只存当日名次与总量，没有增量口径）。 |
+| GET | `/api/rankings` | 榜单主接口。参数：`window=daily\|weekly\|monthly\|all`（默认 `weekly`）、`dimension=star-delta\|new-repos\|language\|topic\|owner`（默认 `star-delta`）、`language`、`topic`、`keyword`、`limit`（默认 20，收敛到 1–50）、`date=YYYY-MM-DD`（历史快照）。返回 `DashboardData` + `total` / `limit` / `windowLabel` / `deltaSource` / `deltaSources`。非法 `window` / `dimension` / `date` 返回 400；`date` 合法但当天没有快照返回 404。`degraded`（`boolean`）为 `true` 表示 Trending 与 Search 两条上游全部失败，此时 `updatedAt` 为空字符串；与 `stale`（是否用了过期缓存）是两个独立字段。`rankDeltaAvailable`（`boolean`）表示名次变化是否适用：仅实时、非 `all`、`star-delta`、无筛选且读取了历史名次时为 `true`（此时 `rankDelta=null` 表示新上榜），否则为 `false` 且 `rankDelta` 恒为 `null`（不适用，前端隐藏该列）。带 `date` 时响应中 `historical: true`、`snapshotDate` 为该日、所有 `delta` 为 `null`、`rankDeltaAvailable=false`（历史快照只存当日名次与总量，没有增量口径；`new-repos` 的窗口内新建以该 `date` 为锚点）。 |
 | GET | `/api/repos/[...slug]` | 仓库详情，`slug = owner/name`，可选 `window`。返回 `{ fullName, repo, window, history, delta, deltaSource }`；不存在返回 404。 |
 | GET | `/api/history` | 快照序列。参数：`fullName=owner/name`、`days`（1–365，默认 30）。无快照返回 `points: []` 而非报错。 |
-| POST | `/api/snapshot` | 抓取并写入快照。`window` 可放查询串或请求体（查询串优先），默认 `weekly`；`universe=1` 时额外刷新每日追踪池（按 star 取前 1000 仓写快照并重算增量榜，未配置 `GITHUB_TOKEN` 时只取 3 页）；带 `prune=1` 时顺带清理过期缓存（Daily Cron 用）。成功返回 `{ ok:true, window, date, repos, snapshots, sources, enriched }`，带 `universe=1` 时再加 `universe: { ok, requested, fetched, pages, deltaRanks, error? }`（`enriched` 是快照后元数据补全的 `attempted/succeeded/failed` 统计）。仅同源请求允许，跨站 `Origin` 返回 403；配置 `SNAPSHOT_TOKEN` 后缺少或错误令牌返回 401；两条上游全部失败返回 503 `{ ok:false, error, sources }`；按 window 隔离的进程内防重入（不同窗口互不阻塞）。 |
+| POST | `/api/snapshot` | 抓取并写入快照。`window` 可放查询串或请求体（查询串优先），默认 `weekly`；`universe=1` 时先刷新每日追踪池（按 star 取前 1000 仓写快照并重算当天增量榜，未配置 `GITHUB_TOKEN` 时只取 3 页），再基于刷新后的增量榜写入快照名次；带 `prune=1` 时顺带清理过期缓存（Daily Cron 用）。成功返回 `{ ok:true, window, date, repos, snapshots, sources, enriched }`，带 `universe=1` 时再加 `universe: { ok, requested, fetched, pages, deltaRanks, error? }`（`enriched` 是快照后元数据补全的 `attempted/succeeded/failed` 统计）。仅同源请求允许，跨站 `Origin` 返回 403；配置 `SNAPSHOT_TOKEN` 后缺少或错误令牌返回 401；两条上游全部失败返回 503 `{ ok:false, error, sources }`；按 window 隔离的进程内防重入（不同窗口互不阻塞）。 |
 | GET | `/api/snapshot-dates` | 可用历史快照日期（降序，最多 90 个）。返回 `{ dates: string[] }`，空库返回空数组；前端据此决定是否显示历史入口。 |
 | GET | `/api/health` | 健康检查。返回 `{ ok:true, checkedAt, db:{ repos, snapshots, ranks, cacheLive, cacheExpired, lastSnapshotDate, deltaRanks:{ latestDate, rows } } }`；`deltaRanks` 反映追踪池预计算是否在正常产出（`latestDate` 落后说明每日刷新断了）；数据库不可用返回 503。可直接接 Uptime 探针。 |
 

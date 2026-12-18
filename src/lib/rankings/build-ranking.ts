@@ -9,7 +9,7 @@ import type {
   TimeWindow,
   TopicStat,
 } from '../types';
-import { WINDOWS, daysAgo } from '../utils';
+import { WINDOWS, shiftDate, todayUtc } from '../utils';
 import { aggregateLanguages, aggregateOwners, aggregateTopics, sortRanked } from './compute';
 
 /**
@@ -39,6 +39,13 @@ export interface BuildRankingInput {
   hasAnyFilter: boolean;
   /** 上一次同日整张榜的名次（fullName → 名次，1 起）；不计算时为 null */
   previousRanks: ReadonlyMap<string, number> | null;
+  /**
+   * 计算「窗口内新建」的锚点日期（YYYY-MM-DD）。
+   * 实时查询传今天（UTC），历史查询传所选快照日期——否则历史视图里的
+   * `new-repos` 会以「今天」为基准，把与历史日期无关的仓库算进窗口。
+   * 缺省回退到 `todayUtc()`，避免旧调用方漏传时行为倒退。
+   */
+  anchorDate?: string;
 }
 
 /** 榜单构建结果 */
@@ -54,6 +61,14 @@ export interface RankingResult {
   totals: RankingTotals;
   deltaSources: Record<DeltaSource, number>;
   deltaSource: DeltaSource;
+  /**
+   * 名次变化是否适用（供前端决定是否渲染该列）。
+   *
+   * `rankDelta === null` 有两种含义：`true` 时表示「上一周期不在榜（新上榜）」，
+   * `false` 时表示「口径不适用（筛选/历史/非增量维度）」；显式暴露布尔值，
+   * 前端就不必靠字段缺省或零值猜语义，避免筛选态把 null 误渲染成新上榜。
+   */
+  rankDeltaAvailable: boolean;
 }
 
 /**
@@ -96,22 +111,30 @@ export function buildRanking({
   filtered,
   hasAnyFilter,
   previousRanks,
+  anchorDate = todayUtc(),
 }: BuildRankingInput): RankingResult {
+  // 窗口内新建以调用方给定的锚点为基准：实时是今天、历史是所选快照日期，
+  // 下界用 UTC 平移计算，避免历史视图中的「新建」随今天漂移。
+  const createdSince = shiftDate(anchorDate, -WINDOWS[window].days);
+
   // 窗口内新建：all 窗口没有「新建」语义，固定返回空数组（接口契约）
   const newRepos =
     window === 'all'
       ? []
-      : sortByStarsDesc(
-          filtered.filter((repo) => isCreatedWithin(repo, daysAgo(WINDOWS[window].days))),
-        );
+      : sortByStarsDesc(filtered.filter((repo) => isCreatedWithin(repo, createdSince)));
 
   // 新星仓库维度直接用上面这批仓库：它的排名字段就是当前 star，而不是窗口增量
   const ordered = dimension === 'new-repos' ? newRepos : sortRanked(filtered, window);
 
+  // 只有「读取了历史名次」且口径适用时才算名次变化；显式布尔值把 null 的
+  // 「新上榜」与「不适用」区分开，前端据此隐藏列而不是把所有 null 当新上榜。
+  const rankDeltaAvailable =
+    previousRanks !== null && needsRankDelta(dimension, window, hasAnyFilter);
+
   // 名次变化就地写进副本：调用方持有的 filtered 可能是别处仍在使用的对象，
   // 纯函数不应该修改入参（这里多一次浅拷贝换取可预测的调用语义）
   const withRanks =
-    previousRanks && needsRankDelta(dimension, window, hasAnyFilter)
+    rankDeltaAvailable && previousRanks
       ? ordered.map((repo, index) => {
           const previousRank = previousRanks.get(repo.fullName) ?? null;
           // 正数表示名次上升（例如上次第 14、本次第 10 → +4）
@@ -166,5 +189,6 @@ export function buildRanking({
     totals,
     deltaSources,
     deltaSource: dominantSource,
+    rankDeltaAvailable,
   };
 }

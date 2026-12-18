@@ -1,0 +1,3 @@
+schema: spec-driven
+created: 2026-12-18
+goal: 修复快照名次一致性、rankDelta 语义与历史新建仓库锚点等 P1 数据正确性缺陷

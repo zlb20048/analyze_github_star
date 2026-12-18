@@ -483,11 +483,110 @@ async function computeCoverageDays(): Promise<number> {
 }
 
 /**
+ * 把候选池的「当前值」合并为当天的快照点。
+ *
+ * 为什么需要：快照写 `ranks` 发生在落库之前，若只读数据库里的既有历史，今天的值
+ * 尚未入库——daily 窗口仅有昨天一个点时 `history.length === 1`，`computeDelta`
+ * 会回退到 Trending 官方增量；但落库后实时查询读到 [昨天, 今天] 两点会改用快照
+ * 差值，导致当日 `ranks` 与实时榜单顺序不一致（P1-1）。提前把当天点补进历史，
+ * 写前计算就等价于写后实时会看到的历史。
+ *
+ * 若历史里已有同一天的点（同日重跑），用本次当前值替换，避免重复日期干扰判据。
+ */
+function mergeCurrentSnapshotPoint(
+  history: SnapshotPoint[],
+  current: SnapshotPoint,
+): SnapshotPoint[] {
+  const rest = history.filter((point) => point.date !== current.date);
+  return [...rest, current].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+/** rankPoolRepos 的可选口径参数 */
+interface RankPoolOptions {
+  /**
+   * 是否把候选池当前值作为「当天快照点」补入历史。
+   * 仅快照写 `ranks` 路径为 true；实时路径必须为 false（实时读到的就是已落库历史）。
+   */
+  includeCurrentSnapshot?: boolean;
+  /** 当前快照日期；仅在 includeCurrentSnapshot=true 时使用，缺省取 todayUtc() */
+  currentDate?: string;
+}
+
+/**
+ * 计算候选池中每个仓库的窗口增量与 Trend 名次信息。
+ *
+ * 实时榜单与快照写 `ranks` 必须共用这一实现：两者若各自计算口径（例如快照只看
+ * Trending 官方增量、实时优先快照差值），同一份数据下实时顺序与当日 `ranks`
+ * 顺序就会不一致，后续 `rankDelta` 全部失真（P1-1）。
+ *
+ * 只读取窗口范围内的历史：`computeDelta` 用「最早快照」做差，若把更早的快照也
+ * 传进来，30 天的累计增量会被误当成 7 天增量；all 窗口不计算增量，固定读 30 天
+ * 仅用于 `sources.snapshots` 的展示统计。
+ *
+ * @param options 快照路径传 includeCurrentSnapshot=true 把今天的当前值补入历史（P1-1）
+ * @returns ranked 保留候选池原顺序（排序由调用方决定）；snapshotPoints 为参与
+ *   增量计算而读到的已落库快照点总数，供实时响应的 `sources.snapshots` 展示
+ */
+async function rankPoolRepos(
+  pool: RepoPool,
+  window: TimeWindow,
+  options: RankPoolOptions = {},
+): Promise<{ ranked: RankedRepo[]; snapshotPoints: number }> {
+  const { includeCurrentSnapshot = false } = options;
+  const currentDate = includeCurrentSnapshot ? (options.currentDate ?? todayUtc()) : null;
+  const historyDays = window === 'all' ? 30 : Math.max(WINDOWS[window].days, 1);
+  // 追踪池条目的增量已预计算，不再读取它们的历史：
+  // 上千个仓库的全量历史既占内存又增加 D1 往返，且预计算结果与 computeDelta 的窗口判据一致。
+  const historyNames = pool.repos
+    .filter((repo) => !pool.precomputed.has(repo.fullName))
+    .map((repo) => repo.fullName);
+  // 一次性批量取回整池仓库的历史：逐个 getSnapshotHistory 在 Workers 上就是
+  // 几十次到 D1 的往返，首屏会明显变慢（批读见 db.getSnapshotHistories）
+  const historyMap = await getSnapshotHistories(historyNames, historyDays);
+
+  // 快照点总数用于 sources.snapshots，反映本地历史积累程度（只统计已落库的点）
+  let snapshotPoints = 0;
+  // 逐仓库计算增量：Trending 名次与 Search 元数据在 loadRepoPool 中已按 fullName 合并
+  const ranked: RankedRepo[] = pool.repos.map((repo) => {
+    const trend = pool.trending.get(repo.fullName);
+    const precomputed = pool.precomputed.get(repo.fullName);
+    let delta: number | null;
+    let source: DeltaSource;
+    if (precomputed !== undefined) {
+      // 追踪池增量：口径与「快照差值」一致，因此对前端仍标记为 snapshot
+      delta = precomputed;
+      source = 'snapshot';
+    } else {
+      const storedHistory = historyMap.get(repo.fullName) ?? [];
+      snapshotPoints += storedHistory.length;
+      // 快照路径：把本次当前值视为今天的快照点，使写前计算与写后实时口径一致
+      const history = currentDate
+        ? mergeCurrentSnapshotPoint(storedHistory, {
+            date: currentDate,
+            stars: repo.stars,
+            forks: repo.forks,
+            issues: repo.issues,
+          })
+        : storedHistory;
+      ({ delta, source } = computeDelta(repo.stars, history, window, trend?.delta));
+    }
+    return {
+      ...repo,
+      delta,
+      deltaSource: source,
+      trendRank: trend?.rank ?? null,
+      rankDelta: null,
+    };
+  });
+
+  return { ranked, snapshotPoints };
+}
+
+/**
  * 仪表盘统一入口：组装榜单、聚合、覆盖率与数据源状态。
  *
  * 流程：构造候选池 → 逐仓库计算增量 → 应用筛选 → 维度排序/聚合 → 分页。
- * 增量计算需要「窗口内」的快照，因此这里只读取窗口天数的历史，
- * 避免 computeDelta 拿到过老的最早快照而把 30 天增量误当成 7 天增量。
+ * 增量计算需要「窗口内」的快照，由 rankPoolRepos 统一完成（与快照名次共用）。
  */
 export async function getDashboardData(params: DashboardParams = {}): Promise<DashboardResult> {
   const window = normaliseWindow(params.window);
@@ -500,44 +599,8 @@ export async function getDashboardData(params: DashboardParams = {}): Promise<Da
   };
 
   const pool = await loadRepoPool(window, filters);
-  // 只读取窗口范围内的历史：computeDelta 用「最早快照」做差，
-  // 若把更早的快照也传进来，30 天的累计增量会被误当成 7 天增量。
-  // all 窗口不计算增量，固定读 30 天仅用于 sources.snapshots 的展示统计。
-  const historyDays = window === 'all' ? 30 : Math.max(WINDOWS[window].days, 1);
-
-  // 快照点总数用于 sources.snapshots，反映本地历史积累程度
-  let snapshotPoints = 0;
-  // 追踪池条目的增量已预计算，不再读取它们的历史：
-  // 上千个仓库的全量历史既占内存又增加 D1 往返，且预计算结果与 computeDelta 的窗口判据一致。
-  const historyNames = pool.repos
-    .filter((repo) => !pool.precomputed.has(repo.fullName))
-    .map((repo) => repo.fullName);
-  // 一次性批量取回整池仓库的历史：逐个 getSnapshotHistory 在 Workers 上就是
-  // 几十次到 D1 的往返，首屏会明显变慢（批读见 db.getSnapshotHistories）
-  const historyMap = await getSnapshotHistories(historyNames, historyDays);
-  // 逐仓库计算增量：Trending 名次与 Search 元数据在 loadRepoPool 中已按 fullName 合并
-  const ranked: RankedRepo[] = pool.repos.map((repo) => {
-    const trend = pool.trending.get(repo.fullName);
-    const precomputed = pool.precomputed.get(repo.fullName);
-    let delta: number | null;
-    let source: DeltaSource;
-    if (precomputed !== undefined) {
-      // 追踪池增量：口径与「快照差值」一致，因此对前端仍标记为 snapshot
-      delta = precomputed;
-      source = 'snapshot';
-    } else {
-      const history = historyMap.get(repo.fullName) ?? [];
-      snapshotPoints += history.length;
-      ({ delta, source } = computeDelta(repo.stars, history, window, trend?.delta));
-    }
-    return {
-      ...repo,
-      delta,
-      deltaSource: source,
-      trendRank: trend?.rank ?? null,
-      rankDelta: null,
-    };
-  });
+  // 与快照写 ranks 共用同一套候选池增量计算，保证同一数据下顺序一致（P1-1）
+  const { ranked, snapshotPoints } = await rankPoolRepos(pool, window);
 
   // 统一「先算增量、后筛选、再聚合/排序」的顺序：
   // 增量只依赖单个仓库自身，与筛选无关，保持单一顺序可以让 totals 与各项聚合都来自同一份数据。
@@ -558,6 +621,8 @@ export async function getDashboardData(params: DashboardParams = {}): Promise<Da
     filtered,
     hasAnyFilter,
     previousRanks,
+    // 实时 New-repos 以当前 UTC 日期为锚点；历史路径另行传所选日期
+    anchorDate: todayUtc(),
   });
 
   return {
@@ -711,6 +776,8 @@ export async function getHistoricalDashboardData(
     filtered,
     hasAnyFilter,
     previousRanks: null,
+    // 历史 new-repos 必须以所选快照日期为锚点，而不是今天（P1-3）
+    anchorDate: date,
   });
 
   return {
@@ -856,7 +923,13 @@ export async function getRepoHistory(fullName: string, days = 30): Promise<Snaps
  * 必须按 window 隔离（而不是单个共享变量）：否则 weekly 执行期间触发的 monthly 请求
  * 会直接复用 weekly 的 Promise，monthly 从未真正写入却被报告为成功（P1-3）。
  */
-const snapshotInFlight = new Map<TimeWindow, Promise<SnapshotResult>>();
+/** 内部快照运行结果：额外保留候选池，供在途请求补刷新追踪池后重算名次（不重新抓取上游） */
+interface SnapshotRun {
+  result: SnapshotResult;
+  pool: RepoPool;
+}
+
+const snapshotInFlight = new Map<TimeWindow, Promise<SnapshotRun>>();
 
 /**
  * 正在执行的追踪池刷新任务。
@@ -911,9 +984,10 @@ async function runUniverseRefresh(): Promise<UniverseResult> {
  * 并发调用（同一 window）会复用同一个 Promise（进程内防重入）；
  * 不同 window 之间互不影响；跨进程并发由 SQLite 的主键幂等写入兜底。
  *
- * @param universe 是否在主流程完全成功后再刷新每日追踪池。
- *   放在快照之后串行执行：追踪池抓取较慢且可能被 Search 限流，
- *   不能拖慢或影响「当天榜单快照」这一核心写入。
+ * @param universe 是否刷新每日追踪池。
+ *   统一时序：带追踪池的请求先刷新追踪池（写当天 `delta_ranks` 与追踪池元数据/快照），
+ *   再构建候选池、计算并写入当日名次，使 `ranks` 与随后实时榜单读到同一版增量榜（P1-1）。
+ *   追踪池失败仍只降级为 `universe.ok=false`，不影响快照成功语义。
  */
 export async function fetchAndPersistSnapshot(
   window: TimeWindow = DEFAULT_WINDOW,
@@ -924,11 +998,12 @@ export async function fetchAndPersistSnapshot(
   }
   const existing = snapshotInFlight.get(window);
   if (existing) {
-    const result = await existing;
+    const completed = await existing;
     // 复用了正在执行的任务：若它已带追踪池结果就直接返回；
-    // 否则等它成功后再补一次追踪池刷新（同日幂等，不会重复抓取）。
-    if (!universe || result.universe) return result;
-    return { ...result, universe: await runUniverseRefresh() };
+    // 否则等它成功后再补刷新追踪池，并用同一候选池重算当日名次以保持实时口径一致。
+    if (!universe || completed.result.universe) return completed.result;
+    const universeResult = await runUniverseRefresh();
+    return rerankSnapshotAfterUniverse(window, completed, universeResult);
   }
 
   const run = runSnapshot(window, universe);
@@ -942,11 +1017,66 @@ export async function fetchAndPersistSnapshot(
       if (snapshotInFlight.get(window) === run) snapshotInFlight.delete(window);
     },
   );
-  return run;
+  return (await run).result;
+}
+
+/**
+ * 在途快照完成后补刷新追踪池，再用原候选池重算并覆盖当日 ranks。
+ *
+ * 刷新会改写当天 `delta_ranks`：若直接返回旧 ranks，实时榜单（读新增量榜）与
+ * 刚写入的 ranks（读旧增量榜）会再次分叉。这里不重新抓取 Trending/Search——
+ * 先从原候选池剔除上一轮由追踪池并入的条目，再按刷新后的最新增量榜重新合并
+ * （只读库），重跑 `recordSnapshots` 覆盖当日名次（`snapshots` 按主键幂等覆盖）。
+ */
+async function rerankSnapshotAfterUniverse(
+  window: TimeWindow,
+  run: SnapshotRun,
+  universeResult: UniverseResult,
+): Promise<SnapshotResult> {
+  const { pool, result } = run;
+  // 还原上游候选池：追踪池条目只来自 mergeUniversePool，剔除后重新合并不会残留旧集合
+  const baseRepos = pool.repos.filter((repo) => !pool.universeFullNames.has(repo.fullName));
+  const repoMap = new Map(baseRepos.map((repo) => [repo.fullName, repo]));
+  const merge = await mergeUniversePool(window, repoMap);
+  const refreshedPool: RepoPool = {
+    ...pool,
+    repos: [...repoMap.values()],
+    precomputed: merge.precomputed,
+    universeFullNames: merge.universeFullNames,
+    universeCount: merge.precomputed.size,
+  };
+  const { ranked } = await rankPoolRepos(refreshedPool, window, {
+    includeCurrentSnapshot: true,
+    currentDate: result.date,
+  });
+  const sorted = sortRanked(ranked, window).slice(0, MAX_SNAPSHOT_REPOS);
+  // 追踪池刷新已经 upsert 了新条目的完整元数据，这里只需覆盖当日快照与名次
+  await recordSnapshots(
+    result.date,
+    window,
+    sorted.map((repo, index) => ({
+      fullName: repo.fullName,
+      stars: repo.stars,
+      forks: repo.forks,
+      issues: repo.issues,
+      rank: index + 1,
+    })),
+  );
+  return {
+    ...result,
+    repos: refreshedPool.repos.length,
+    snapshots: sorted.length,
+    universe: universeResult,
+  };
 }
 
 /** 执行一次快照写入（不含锁逻辑） */
-async function runSnapshot(window: TimeWindow, universe: boolean): Promise<SnapshotResult> {
+async function runSnapshot(window: TimeWindow, universe: boolean): Promise<SnapshotRun> {
+  // P1-1 时序统一：universe=1 时必须在构建候选池与计算名次之前刷新追踪池。
+  // 刷新会覆盖当天 delta_ranks 并补写追踪池 repos/snapshots；若先写 ranks，
+  // 名次基于旧增量榜，而随后实时榜单读取新增量榜，同一份数据下顺序必然分叉。
+  const universeResult = universe ? await runUniverseRefresh() : null;
+
   const pool = await loadRepoPool(window, {});
 
   // 两条上游同时失败时没有任何可信数据：继续往下跑只会以「0 条仓库」的假成功收场，
@@ -955,23 +1085,17 @@ async function runSnapshot(window: TimeWindow, universe: boolean): Promise<Snaps
     throw new SnapshotUnavailableError(window, { trending: pool.trendingOk, search: pool.searchOk });
   }
 
-  // 快照只需要名次口径：用 Trending 增量（或 star）排序，无需读取历史快照。
-  // 传空数组是有意为之——若读历史，computeDelta 会用旧快照算差值，
-  // 而快照的用途正是为「明天」积累差值基准，不能自己消费自己。
-  const ranked: RankedRepo[] = pool.repos.map((repo) => {
-    const trend = pool.trending.get(repo.fullName);
-    const { delta, source } = computeDelta(repo.stars, [], window, trend?.delta);
-    return {
-      ...repo,
-      delta,
-      deltaSource: source,
-      trendRank: trend?.rank ?? null,
-      rankDelta: null,
-    };
+  // 固定本次快照日期：增量计算中的「今天当前点」与写库使用同一个 UTC 日期，避免跨日界错位
+  const date = todayUtc();
+
+  // 写 ranks 时把「当前值」作为当天快照点补入历史，使写前计算等价于写入后实时
+  // getDashboardData 会看到的历史（P1-1）；本次写入不会成为未来日期的基准。
+  const { ranked } = await rankPoolRepos(pool, window, {
+    includeCurrentSnapshot: true,
+    currentDate: date,
   });
 
   const sorted = sortRanked(ranked, window).slice(0, MAX_SNAPSHOT_REPOS);
-  const date = todayUtc();
 
   // 按来源拆分写入：Trending 专属仓库缺少 createdAt/pushedAt/license/topics/issues 等字段，
   // 必须用 partial 语义写入，否则占位值会覆盖已有的真实元数据（P0-1）；
@@ -999,18 +1123,17 @@ async function runSnapshot(window: TimeWindow, universe: boolean): Promise<Snaps
   // 补全内部已兜住所有异常，不会改变本次快照的成功语义。
   const enriched = await enrichMissingMetadata(pool.repos);
 
-  // 追踪池放在整个原有流程（含元数据补全）完全成功之后：
-  // 它抓取慢、可能触发 Search 限流，失败也只是 ok=false，不影响本次快照的成功语义。
-  const universeResult = universe ? await runUniverseRefresh() : null;
-
   return {
-    window,
-    date,
-    repos: pool.repos.length,
-    snapshots: sorted.length,
-    sources: { trending: pool.trendingOk, search: pool.searchOk },
-    enriched,
-    universe: universeResult,
+    result: {
+      window,
+      date,
+      repos: pool.repos.length,
+      snapshots: sorted.length,
+      sources: { trending: pool.trendingOk, search: pool.searchOk },
+      enriched,
+      universe: universeResult,
+    },
+    pool,
   };
 }
 

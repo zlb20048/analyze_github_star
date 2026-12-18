@@ -15,7 +15,7 @@ npm run dev          # 开发服务器（默认 3000，可用 -- -p 3939 换端�
 npm run preview      # opennextjs-cloudflare build + wrangler dev（真实 Worker 运行时 + 本地 D1）
 npm run deploy       # 构建并部署到 Cloudflare（需先 wrangler login 并填好 database_id）
 npm run build        # 仅 Next 生产构建（Node 侧检查用，不产出 Worker 包）
-npm test             # vitest 全量（10 个文件 / 181 用例，纯 lib 层，不碰网络）
+npm test             # vitest 全量（12 个文件 / 200 用例，纯 lib 层 + 前端纯函数，不碰网络）
 npm run test:e2e     # Playwright 冒烟（9 条链路，含历史快照视图与追踪池提示；需本地 dev server 或 E2E_BASE_URL）
 npx tsc --noEmit -p .  # 类型检查（提交前必跑）
 npm run snapshot     # 通过 HTTP 触发 /api/snapshot，默认 daily/weekly/monthly
@@ -71,7 +71,7 @@ GitHub Search API ──────────────► src/lib/github/s
       src/components/charts/*（纯 props 展示，内部不发请求）
 ```
 
-榜单口径单独收在 `src/lib/rankings/build-ranking.ts`（纯函数，无 IO）：`buildRanking({window, dimension, limit, filtered, hasAnyFilter, previousRanks})` 一次产出 `items/total/newRepos/languages/topics/owners/totals/deltaSources/deltaSource`。`service.ts` 只负责查数据（候选池、历史名次、覆盖率），排名规则一律不在 IO 层——改排序、改正名次变化、改聚合基数时改这一个文件，`build-ranking.test.ts` 是它的回归网；`needsRankDelta()` 同时供 service 判断「要不要多打一次历史名次查询」。
+榜单口径单独收在 `src/lib/rankings/build-ranking.ts`（纯函数，无 IO）：`buildRanking({window, dimension, limit, filtered, hasAnyFilter, previousRanks, anchorDate})` 一次产出 `items/total/newRepos/languages/topics/owners/totals/deltaSources/deltaSource/rankDeltaAvailable`。`service.ts` 只负责查数据（候选池、历史名次、覆盖率），排名规则一律不在 IO 层——改排序、改正名次变化、改聚合基数时改这一个文件，`build-ranking.test.ts` 是它的回归网；`needsRankDelta()` 同时供 service 判断「要不要多打一次历史名次查询」。`anchorDate` 用于 `new-repos` 的窗口下界（`shiftDate(anchorDate, -days)`）：实时传 `todayUtc()`，历史传所选 `date`。
 
 ### 增量口径（最容易被改坏的规则）
 
@@ -87,7 +87,9 @@ GitHub Search API ──────────────► src/lib/github/s
 
 候选池由三条来源合并：**Trending 页**、**窗口内新建的 Search 结果**、**追踪池增量榜**。追踪池由 `src/lib/rankings/universe.ts` 每日刷新——Search 按总 star 取前 1000 仓 upsert 元数据并按当天日期写 `snapshots`，再用「窗口内最早快照 → 今天」的差值算出 daily/weekly/monthly 各前 200 名，写入 `delta_ranks(date, window, full_name, delta, stars)`。请求路径在 `loadRepoPool` 里读**最近一次且不早于昨天**的增量榜，只补候选池里没有的仓库（已有 Trending 条目的实时增量更准，不覆盖），这些条目的 `deltaSource` 为 `snapshot`。增量榜过期就不合并，退回原池子。`all` 窗口不参与合并（该窗口本来就按总 star 排序）。
 
-`rankDelta`（排名升降）来自 `ranks` 表的上一周期同日期记录，正数表示排名上升；只有连续多日跑快照后才会出现非空值；**筛选（language/topic/keyword）生效时恒为 `null`**——筛选后 items 下标与未筛选的全局 `ranks` 表口径不可比，不能强行计算。
+`rankDelta`（排名升降）来自 `ranks` 表的上一周期同日期记录，正数表示排名上升；只有连续多日跑快照后才会出现非空值；**筛选（language/topic/keyword）生效时恒为 `null`**——筛选后 items 下标与未筛选的全局 `ranks` 表口径不可比，不能强行计算。响应里的必填 `rankDeltaAvailable` 显式区分 `null` 语义：仅当实时、非 all、star-delta、无筛选且读取了历史名次时为 `true`（此时 `null` 才表示「新上榜」）；否则为 `false`（表示「不适用」）。前端 `shouldShowRankDelta` 据此并在筛选/历史态隐藏「名次变化」列，绝不把不适用的 `null` 渲染成「新上榜」。
+
+快照写 `ranks` 名次必须与实时榜单口径一致：`runSnapshot` 与 `getDashboardData` 共用 `rankPoolRepos`（读取窗口内已有快照 → `computeDelta`，追踪池条目用预计算增量）后再调用同一个 `sortRanked`；快照路径额外通过 `includeCurrentSnapshot` 把候选池当前值作为「今天」的快照点合并进历史（历史已有同日点则替换），使写前计算等价于写入后实时读取 `[昨天, 今天]`（daily 仅有昨天一个点时也不会回退 Trending），但本次写入仍不作为未来日期的基准。带 `universe=1` 时**先**刷新追踪池（覆盖当天 `delta_ranks`）再构建候选池、计算并写入 `ranks`（在途普通快照被带 universe 请求复用时，补刷新后用原候选池重新合并最新增量榜并重算覆盖当日 `ranks`），保证快照与实时读取同一版增量榜。`recordSnapshots` 在同一批语句里先 `DELETE` 同日同窗口的旧 `ranks` 行再插入本次行（空榜单也删除），候选池缩小不会残留旧名次；`snapshots` 是跨窗口共享的历史事实，**不随重跑删除**，只按主键 upsert。注意单次最多 201 条语句按 50 条分块，跨 batch 非原子：中途失败会留下部分当日名次与部分 `snapshots`，重跑同日幂等收敛。
 
 ### 历史快照视图（`/api/rankings?date=YYYY-MM-DD`）
 
@@ -95,7 +97,7 @@ GitHub Search API ──────────────► src/lib/github/s
 
 - 名次与 star/fork/issue 全部来自 `getRankedSnapshotForDate(window, date)`——`ranks r JOIN snapshots s ON s.full_name = r.full_name AND s.date = r.date`，按当日 `rank` 升序。**不要用 `repos` 表的当前值**，否则历史榜单会显示今天的数字。
 - 描述/语言/topics/createdAt 仍取 `repos` 表**当前值**（接受时间错配：为历史元数据单独建表会让存储成倍增长）。
-- 只有一天的数据点 ⇒ `delta` 恒 `null`、`deltaSource` 恒 `insufficient`、`rankDelta` 恒 `null`；`sortRanked` 会自动退回 star 降序 + fullName 升序，不需要额外排序。
+- 只有一天的数据点 ⇒ `delta` 恒 `null`、`deltaSource` 恒 `insufficient`、`rankDelta` 恒 `null`、`rankDeltaAvailable` 恒 `false`；`sortRanked` 会自动退回 star 降序 + fullName 升序，不需要额外排序。`new-repos` 维度的「窗口内新建」以所选 `date` 为锚点（`buildRanking` 的 `anchorDate`），不是今天。
 - 响应带 `historical: true` 与 `snapshotDate`；实时路径显式返回 `historical: false`、`snapshotDate: null`（两个字段在 `DashboardData` 里都是**必填**）。
 - 日期校验（`normaliseSnapshotDate`）：形状 `YYYY-MM-DD`、真实日历日（`2026-02-31` 用「解析后回写比对」识别）、不晚于今天（UTC）→ 否则 400；日期合法但无快照 → `SnapshotDateNotFoundError` → 404。前端遇到 404 会 toast 提示并自动移除 `date` 回到实时，**不能停在错误态**。
 - 边缘缓存 TTL：历史 300 秒（`HISTORY_EDGE_TTL_SECONDS`），实时 30 秒；缓存键天然含 `date`。历史响应里 `sources.trending/search` 被刻意置为 `true`（前端用它判断上游故障），判断数据量要看 `sources.snapshots`。
@@ -121,7 +123,7 @@ GitHub Search API ──────────────► src/lib/github/s
 
 表结构在**每个隔离环境首次访问时自举**（`ensureSchema()`，模块级 Promise 缓存，失败自动重试），全部 `CREATE TABLE IF NOT EXISTS`——D1 没有可预置的空库文件。事务改用 D1 的 `batch()`（语句块内原子），`runBatched()` 按 50 条分块（D1 单条语句参数上限 100，取 90 余量）。
 
-同一天重复写入是幂等的（upsert / 唯一键）。`upsertRepos(repos, { partial })`：仅在 Trending 命中、未被 Search 合并的仓库用 `partial:true` 写入——`created_at/pushed_at/license` 用 `COALESCE(excluded.x, repos.x)` 不覆盖已有真实值，`topics/issues` 仅在新值非空/非零时覆盖，避免 Trending 的占位值（`createdAt:null` 等）冲掉之前由 Search 详情页回填的真实元数据；stars/forks/language/description 任何模式下都直接覆盖为最新值。`POST /api/snapshot` 的进程内防重入是按 window 隔离的 `Map<TimeWindow, Promise>`，不同窗口互不阻塞/复用。批量读用 `getSnapshotHistories(fullNames, days)` 与 `getRanksAt(window, date)` 一次取回整组数据——Workers 里每次查询都是到 D1 的真实往返，`getSnapshotHistory`/`getRankAt` 的单仓库版本只留给详情页用。
+同一天重复写入是幂等的（upsert / 唯一键）；`ranks` 按 `(date, window)` 先删后写整张榜，`snapshots` 保持 upsert 不删除。`upsertRepos(repos, { partial })`：仅在 Trending 命中、未被 Search 合并的仓库用 `partial:true` 写入——`created_at/pushed_at/license` 用 `COALESCE(excluded.x, repos.x)` 不覆盖已有真实值，`topics/issues` 仅在新值非空/非零时覆盖，避免 Trending 的占位值（`createdAt:null` 等）冲掉之前由 Search 详情页回填的真实元数据；stars/forks/language/description 任何模式下都直接覆盖为最新值。`POST /api/snapshot` 的进程内防重入是按 window 隔离的 `Map<TimeWindow, Promise>`，不同窗口互不阻塞/复用。批量读用 `getSnapshotHistories(fullNames, days)` 与 `getRanksAt(window, date)` 一次取回整组数据——Workers 里每次查询都是到 D1 的真实往返，`getSnapshotHistory`/`getRankAt` 的单仓库版本只留给详情页用。
 
 ### 快照写入鉴权与元数据补全
 
@@ -145,7 +147,7 @@ GitHub Search API ──────────────► src/lib/github/s
 ## 前端结构
 
 - `src/app/page.tsx` 是服务端壳，只负责 `<Suspense>` + 字体/metadata；`src/components/dashboard/DashboardView.tsx` 是唯一的客户端状态机，持有 `window/dimension/language/topic/keyword/date` 并**全部同步到 URL search params**（刷新、复制链接可复现状态）。
-- 历史视图：`date` 是 URL 状态的一部分（`parseDateParam` 三层校验：形状 / 真实日历日 / 不晚于今天，任一层不过就当未指定）。`availableDates` 来自 `/api/snapshot-dates`（失败静默、空数组则不渲染入口），首次榜单成功后再补拉一次，避免惰性快照刚写入的新日期要等刷新。历史态下：工具栏状态区换成「历史快照 · 日期 + 返回实时」、快照按钮禁用、自动快照 effect 提前 return、`showRankDelta` 关闭（否则 null 会渲染成「新上榜」）、条形图强制 `metric='stars'`、六维雷达卡隐藏（六维全含增量，历史全 0 会畸形）、KPI 增量显示「—」。
+- 历史视图：`date` 是 URL 状态的一部分（`parseDateParam` 三层校验：形状 / 真实日历日 / 不晚于今天，任一层不过就当未指定）。`availableDates` 来自 `/api/snapshot-dates`（失败静默、空数组则不渲染入口），首次榜单成功后再补拉一次，避免惰性快照刚写入的新日期要等刷新。历史态下：工具栏状态区换成「历史快照 · 日期 + 返回实时」、快照按钮禁用、自动快照 effect 提前 return、`showRankDelta` 关闭（否则 null 会渲染成「新上榜」）、条形图强制 `metric='stars'`、六维雷达卡隐藏（六维全含增量，历史全 0 会畸形）、KPI 增量显示「—」。筛选态同样通过 `shouldShowRankDelta` 隐藏名次变化列：历史态或 `hasActiveFilters` 为真立即隐藏，非 `star-delta` 维度或 `all` 窗口前置隐藏，切换参数后旧响应（响应所属 `window`/`dimension` 与当前请求不一致）在等新数据期间也保持隐藏；服务端返回 `rankDeltaAvailable` 时以其为准，旧服务端缺省该字段时回退到 `star-delta` + 非 `all` 判断。
 - 图表组件在 `src/components/charts/`，**纯展示**：只通过 props 接收数据，不 fetch、不读全局状态；空数据渲染空态（`ChartEmpty`），不画零值图形。数据转换纯函数在 `transforms.ts`，有单测。
 - `Chart.tsx` 统一封装 ECharts 按需引入、明暗主题 token、`ResizeObserver` 与 `dispose()`；新增图表类型时在这里补充按需 import，不要整体引入 `echarts`。
 - 详情抽屉 `RepoDrawer.tsx` 自行请求 `/api/repos/...` 绘制 `TrendAreaChart`；打开/关闭不得丢失筛选与滚动位置。
@@ -174,7 +176,7 @@ GitHub Search API ──────────────► src/lib/github/s
 - **所有代码注释与 JSDoc 使用简体中文**，注释解释「为什么」而非复述代码；导出的组件/函数必须有文档注释。用户可见文案中文，标识符英文。
 - 无新依赖偏好：图标为内联 SVG，样式只用 Tailwind 4 的 `@theme` token（`src/app/globals.css`），不引入 UI 库。
 - 根目录 `AGENTS.md` 由 `next dev`/`next build` 自动生成并会重写，不要手改或删除。
-- 修改数据口径或 API 契约时，同步更新 `openspec/specs/`（或进行中的 `openspec/changes/<change>/specs/`）、`README.md` 与对应单测；`service.test.ts` 用 `vi.hoisted` mock 掉了 db 与两个上游模块，新增逻辑要保持零真实网络请求。
+- 修改数据口径或 API 契约时，同步更新 `openspec/specs/`（或进行中的 `openspec/changes/<change>/specs/`）、`README.md` 与对应单测；`service.test.ts` 用 `vi.hoisted` mock 掉了 db 与两个上游模块，新增逻辑要保持零真实网络请求；`service-consistency.test.ts` 则注入 `better-sqlite3` 内存驱动（`createSqliteDriver(':memory:')`）走真实 SQL，覆盖快照名次与实时榜单一致性及同日 `ranks` 整榜替换，仅 mock 上游与追踪池编排。
 
 ## 开发环境陷阱（踩过，务必记住）
 
@@ -185,6 +187,6 @@ GitHub Search API ──────────────► src/lib/github/s
 - **库把函数 `toString()` 内联进 HTML 的写法在 Worker 上会炸**：Worker 产物经 esbuild 的 keepNames 变换后，序列化出的函数体会带上 `__name(fn, "fn")` 调用，浏览器里没有这个 helper，于是 `ReferenceError: __name is not defined`——只在线上出现，本地 dev 完全正常。next-themes 的引导脚本正是这种写法，已由 `src/components/theme/ThemeBootstrap.tsx`（手写纯 JS 字符串）替代，并给 `ThemeProvider` 传 `scriptProps={{ type: 'application/json' }}` 让它那段坏脚本不再执行。新增依赖或升级主题/分析类库后，务必用线上地址跑一遍 `E2E_BASE_URL=... npm run test:e2e`（用例会把 pageerror 当成失败）。
 - 本地 D1 数据在 `.wrangler/state/`（已 gitignore）；删掉该目录即清空本地库，下次访问会自动重建表。
 - 本机出网经系统代理（`HTTP_PROXY` / `NODE_USE_ENV_PROXY=1`），Node 22 undici 的 `EnvHttpProxyAgent` 对 `AbortSignal` 的支持不完整，因此 `src/lib/github/client.ts` 用 `Promise.race` 做了独立硬超时兜底，抓取一律走 `ghFetch` / `rawFetch`，**禁止直接裸 `fetch()` 访问外网**。
-- **追踪池只由 Cron daily 与 `POST /api/snapshot?universe=1` 触发，同日只跑一次**：它要消耗 10 页 Search（约 1000 仓）并重算三张增量榜，放进每次快照会打满配额。`worker.ts` 只在 daily 窗口附带 `universe=1`；不要把它加进 weekly/monthly 或页面自动快照。
+- **追踪池只由 Cron daily 与 `POST /api/snapshot?universe=1` 触发，同日只跑一次**：它要消耗 10 页 Search（约 1000 仓）并重算三张增量榜，放进每次快照会打满配额。`worker.ts` 只在 daily 窗口附带 `universe=1`；不要把它加进 weekly/monthly 或页面自动快照。带 `universe=1` 的快照必须先刷新追踪池再计算/写入当日 `ranks`（顺序反了会让 ranks 读到昨天的 `delta_ranks`）。
 - **未配置 `GITHUB_TOKEN` 时追踪池只取前 3 页**（300 仓）：Search 匿名限额只有 10 次/分钟，10 页连续请求会触顶并连带拖垮候选池的 Search。这是刻意的配额保护，不是漏取；配置 token 后才会全取 10 页。
 

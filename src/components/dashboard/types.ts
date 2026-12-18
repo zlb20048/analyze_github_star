@@ -14,7 +14,7 @@ import type {
  * 虽然 `import type` 会被编译期擦除，但把前端类型与后端实现解耦，
  * 可以避免以后误把运行时值带进客户端包。
  */
-export type RankingsResponse = DashboardData & {
+export type RankingsResponse = Omit<DashboardData, 'rankDeltaAvailable'> & {
   /** 筛选后（截断前）的总数 */
   total: number;
   /** 服务端实际生效的条数上限 */
@@ -36,6 +36,15 @@ export type RankingsResponse = DashboardData & {
   historical?: boolean;
   /** 历史视图对应的快照日期（`YYYY-MM-DD`）；实时视图为 null 或缺省 */
   snapshotDate?: string | null;
+  /**
+   * 名次变化是否适用（P2-17）。
+   *
+   * 在 `RankingsResponse` 中用 `Omit<DashboardData, 'rankDeltaAvailable'>` 改写为可选：
+   * 服务端契约里该字段必填，但前端运行时仍需兼容尚未返回该字段的旧服务端——
+   * 缺省时回退到「star-delta + 非 all 窗口」的旧判断；为 false 时表示
+   * `rankDelta=null` 是「不适用」（筛选/历史/非增量维度）而不是「新上榜」。
+   */
+  rankDeltaAvailable?: boolean;
   /**
    * 本次榜单的候选池是否合并了「每日追踪池」的增量条目。
    *

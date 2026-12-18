@@ -47,7 +47,12 @@ export interface RankedRepo extends RepoRecord {
   deltaSource: DeltaSource;
   /** Trending 榜内名次，仅当窗口与目标窗口一致时有值 */
   trendRank: number | null;
-  /** 相对上一周期的名次变化，正数表示上升；null 表示无历史 */
+  /**
+   * 相对上一周期的名次变化，正数表示上升。
+   * null 的语义由响应的 `rankDeltaAvailable` 决定：
+   * - 适用（true）时表示上一周期不在榜（新上榜）；
+   * - 不适用（false，如筛选/历史/非增量维度）时不得解读为「新上榜」。
+   */
   rankDelta: number | null;
 }
 
@@ -104,6 +109,13 @@ export interface DashboardData {
   historical: boolean;
   /** 历史快照对应的 UTC 日期；实时查询为 null */
   snapshotDate: string | null;
+  /**
+   * 名次变化是否适用于本次响应。
+   * 仅实时、非 all 窗口、star-delta 维度、无任何筛选且读取了历史名次时为 true；
+   * 为 false 时所有条目 rankDelta 恒为 null 且语义是「不适用」而非「新上榜」，
+   * 前端必须据此隐藏名次变化列。
+   */
+  rankDeltaAvailable: boolean;
   /**
    * 本次榜单是否包含「每日追踪池」条目。
    * 追踪池增量来自数据库预计算，与 Trending/Search 的实时口径不同；

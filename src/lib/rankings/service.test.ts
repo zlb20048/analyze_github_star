@@ -203,6 +203,7 @@ describe('getDashboardData 增量与降级', () => {
     const data = await getDashboardData({ window: 'weekly' });
 
     expect(data.items[0]).toMatchObject({ delta: 100, deltaSource: 'snapshot', rankDelta: 2 });
+    expect(data.rankDeltaAvailable).toBe(true);
     expect(data.sources.snapshots).toBe(2);
   });
 
@@ -227,9 +228,23 @@ describe('getDashboardData 增量与降级', () => {
     const data = await getDashboardData({ window: 'weekly', language: 'Go' });
 
     expect(data.items[0].rankDelta).toBeNull();
-    // 保险起见也验证 keyword/topic 筛选同样置 null
+    expect(data.rankDeltaAvailable).toBe(false);
+    // 保险起见也验证 keyword/topic 筛选同样置 null 且声明不适用
     const byKeyword = await getDashboardData({ window: 'weekly', keyword: 'alpha' });
     expect(byKeyword.items[0].rankDelta).toBeNull();
+    expect(byKeyword.rankDeltaAvailable).toBe(false);
+  });
+
+  it('历史快照视图的 rankDeltaAvailable 恒为 false', async () => {
+    dbMocks.getRankedSnapshotForDate.mockResolvedValue([
+      { fullName: 'a/alpha', rank: 1, stars: 500, forks: 5, issues: 1 },
+    ]);
+    dbMocks.getRepos.mockResolvedValue([makeRepo({ fullName: 'a/alpha' })]);
+
+    const data = await getHistoricalDashboardData({ date: '2026-01-02' });
+
+    expect(data.rankDeltaAvailable).toBe(false);
+    expect(data.items[0].rankDelta).toBeNull();
   });
 
   it('上游全部失败时返回空数据集而不是抛错，但要如实标记 degraded 并且不伪装 updatedAt（P1-5）', async () => {
@@ -785,6 +800,29 @@ describe('getHistoricalDashboardData 历史快照榜单', () => {
     expect(dbMocks.getRankedSnapshotForDate).not.toHaveBeenCalled();
   });
 
+  it('历史 new-repos 以所选快照日期为锚点，而不是今天（P1-3）', async () => {
+    dbMocks.getRankedSnapshotForDate.mockResolvedValue([
+      { fullName: 'new/in-window', rank: 1, stars: 500, forks: 1, issues: 0 },
+      { fullName: 'new/boundary', rank: 2, stars: 300, forks: 1, issues: 0 },
+      { fullName: 'new/too-old', rank: 3, stars: 900, forks: 1, issues: 0 },
+    ]);
+    dbMocks.getRepos.mockResolvedValue([
+      // 历史日期 2025-01-10 的 weekly 窗口下界为 2025-01-03
+      makeRepo({ fullName: 'new/in-window', createdAt: '2025-01-08T10:00:00Z' }),
+      makeRepo({ fullName: 'new/boundary', createdAt: '2025-01-03T00:00:00Z' }),
+      makeRepo({ fullName: 'new/too-old', createdAt: '2025-01-02T23:59:59Z' }),
+    ]);
+
+    const data = await getHistoricalDashboardData({
+      date: '2025-01-10',
+      window: 'weekly',
+      dimension: 'new-repos',
+    });
+
+    expect(data.items.map((item) => item.fullName)).toEqual(['new/in-window', 'new/boundary']);
+    expect(data.totals.newRepos).toBe(2);
+  });
+
   it('该日期没有任何快照时抛 SnapshotDateNotFoundError（供 API 层映射 404）', async () => {
     dbMocks.getRankedSnapshotForDate.mockResolvedValue([]);
 
@@ -972,7 +1010,7 @@ describe('追踪池合并（universe）', () => {
 });
 
 describe('快照后的追踪池刷新', () => {
-  it('universe=true 时在快照写入与元数据补全之后串行刷新，并透出 universe 结果', async () => {
+  it('universe=true 时先刷新追踪池，再计算并写入快照名次，并透出 universe 结果', async () => {
     const alpha = makeRepo({ fullName: 'a/alpha', stars: 500 });
     upstreamMocks.fetchTrending.mockResolvedValue(cached([makeTrending(alpha, 50, 1)]));
     upstreamMocks.searchRepos.mockResolvedValue(cached([]));
@@ -996,9 +1034,47 @@ describe('快照后的追踪池刷新', () => {
     });
     // 两个字段并存：补全统计照常返回，追踪池失败也不会吞掉它
     expect(result.enriched).toBeDefined();
-    expect(dbMocks.recordSnapshots.mock.invocationCallOrder[0]).toBeLessThan(
-      universeMocks.refreshUniverse.mock.invocationCallOrder[0],
+    // 先刷新追踪池（改写当天 delta_ranks），再写 ranks，保证快照与实时读取同一版增量榜（P1-1）
+    expect(universeMocks.refreshUniverse.mock.invocationCallOrder[0]).toBeLessThan(
+      dbMocks.recordSnapshots.mock.invocationCallOrder[0],
     );
+  });
+
+  it('同一数据下实时榜单顺序与当日 ranks 顺序一致（快照差值优先于 Trending 官方增量，P1-1）', async () => {
+    const alpha = makeRepo({ fullName: 'a/alpha', stars: 500 });
+    const beta = makeRepo({ fullName: 'b/beta', stars: 900 });
+    // alpha 的 Trending 官方增量（30）低于 beta（80），但 alpha 有覆盖 weekly 窗口的
+    // 快照历史（400 → 500，增量 100），实时榜单应把 alpha 排在第 1。
+    upstreamMocks.fetchTrending.mockResolvedValue(
+      cached([makeTrending(alpha, 30, 2), makeTrending(beta, 80, 1)]),
+    );
+    upstreamMocks.searchRepos.mockResolvedValue(cached([]));
+    dbMocks.getSnapshotHistories.mockResolvedValue(
+      new Map([
+        [
+          'a/alpha',
+          [
+            { date: daysAgo(6), stars: 400, forks: 0, issues: 0 },
+            { date: daysAgo(0), stars: 500, forks: 0, issues: 0 },
+          ],
+        ],
+      ]),
+    );
+
+    await fetchAndPersistSnapshot('weekly');
+    const recorded = dbMocks.recordSnapshots.mock.calls[0][2] as Array<{
+      fullName: string;
+      rank: number;
+    }>;
+    const live = await getDashboardData({ window: 'weekly', limit: 50 });
+
+    // 快照写名次必须使用与实时一致的增量口径，而不是空历史下的 Trending 增量
+    expect(recorded.map((entry) => entry.fullName)).toEqual(['a/alpha', 'b/beta']);
+    expect(recorded.map((entry) => entry.rank)).toEqual([1, 2]);
+    expect(live.items.map((item) => item.fullName)).toEqual(
+      recorded.map((entry) => entry.fullName),
+    );
+    expect(live.items[0]).toMatchObject({ fullName: 'a/alpha', delta: 100, deltaSource: 'snapshot' });
   });
 
   it('未请求追踪池时 SnapshotResult.universe 为 null', async () => {

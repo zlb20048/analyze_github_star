@@ -8,7 +8,11 @@ import { ArrowDownIcon, ArrowUpIcon, ChevronRightIcon } from '@/components/ui/ic
 /** 榜单表格/卡片列表 props */
 export interface RankingTableProps {
   items: RankedRepo[];
-  /** 是否展示「rankDelta」列，仅 star-delta 维度 + 非 all 窗口有意义 */
+  /**
+   * 是否展示「名次变化」列。
+   * 仅当后端声明 `rankDeltaAvailable=true` 且为实时、无筛选、star-delta、非 all
+   * 窗口时为 true；为 false 时整列不渲染，避免把「不适用」的 null 渲染成「新上榜」。
+   */
   showRankDelta: boolean;
   onOpenDetail: (fullName: string) => void;
 }
@@ -43,7 +47,12 @@ function DeltaBadge({ delta, source }: { delta: number | null; source: DeltaSour
   );
 }
 
-/** 排名变化箭头：新上榜用文案，正负用箭头 + 颜色 */
+/**
+ * 排名变化徽标：`null` 表示上一周期不在榜（新上榜），正负用箭头 + 颜色。
+ *
+ * 仅在 `showRankDelta=true`（即后端声明 rankDelta 语义适用）时渲染；
+ * 筛选/历史等不适用场景整列隐藏，不会走到这里把 null 误标成新上榜。
+ */
 function RankDeltaBadge({ value }: { value: number | null }) {
   if (value === null) {
     return <span className="text-xs text-faint">新上榜</span>;

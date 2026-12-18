@@ -108,6 +108,39 @@ describe('buildRanking 排序口径', () => {
     expect(result.newRepos).toEqual([]);
     expect(result.totals.newRepos).toBe(0);
   });
+
+  it('new-repos 以 anchorDate 为锚点计算窗口下界（历史日期不随今天漂移，P1-3）', () => {
+    const result = build({
+      dimension: 'new-repos',
+      window: 'weekly',
+      anchorDate: '2026-01-10',
+      filtered: [
+        // 下界 2026-01-03，当天创建算窗口内（包含边界）
+        makeRepo({ fullName: 'a/boundary', stars: 100, createdAt: '2026-01-03T00:00:00Z' }),
+        // 差一秒早于下界，不算新建
+        makeRepo({ fullName: 'b/just-before', stars: 900, createdAt: '2026-01-02T23:59:59Z' }),
+        // 锚点之后但仍在窗口内
+        makeRepo({ fullName: 'c/after-anchor', stars: 300, createdAt: '2026-01-09T12:00:00Z' }),
+        // 早于历史锚点窗口下界 → 排除
+        makeRepo({ fullName: 'd/old', stars: 500, createdAt: '2025-12-01T00:00:00Z' }),
+      ],
+    });
+    expect(result.newRepos.map((item) => item.fullName)).toEqual(['c/after-anchor', 'a/boundary']);
+  });
+
+  it('new-repos 对 monthly 窗口按 30 天平移 anchorDate', () => {
+    const result = build({
+      dimension: 'new-repos',
+      window: 'monthly',
+      anchorDate: '2026-03-01',
+      filtered: [
+        // 2026-03-01 - 30 天 = 2026-01-30
+        makeRepo({ fullName: 'a/in', stars: 100, createdAt: '2026-01-30T00:00:00Z' }),
+        makeRepo({ fullName: 'b/out', stars: 900, createdAt: '2026-01-29T23:59:59Z' }),
+      ],
+    });
+    expect(result.newRepos.map((item) => item.fullName)).toEqual(['a/in']);
+  });
 });
 
 describe('buildRanking 分页与名次变化', () => {
@@ -120,7 +153,7 @@ describe('buildRanking 分页与名次变化', () => {
     expect(result.total).toBe(30);
   });
 
-  it('提供历史名次时写入 rankDelta（正数表示名次上升）', () => {
+  it('提供历史名次时写入 rankDelta（正数表示名次上升），并声明 rankDeltaAvailable=true', () => {
     const result = build({
       filtered: [
         makeRepo({ fullName: 'a/first', delta: 300 }),
@@ -133,15 +166,38 @@ describe('buildRanking 分页与名次变化', () => {
       ]),
     });
     expect(result.items.map((item) => item.rankDelta)).toEqual([1, -1, null]);
+    expect(result.rankDeltaAvailable).toBe(true);
   });
 
-  it('有筛选条件时不写 rankDelta，即使调用方传了历史名次', () => {
+  it('有筛选条件时不写 rankDelta，且 rankDeltaAvailable=false（P1-8 / P2-17）', () => {
     const result = build({
       hasAnyFilter: true,
       filtered: [makeRepo({ fullName: 'a/one', delta: 300 })],
       previousRanks: new Map([['a/one', 3]]),
     });
     expect(result.items[0].rankDelta).toBeNull();
+    expect(result.rankDeltaAvailable).toBe(false);
+  });
+
+  it('未读取历史名次（历史视图等）或口径不适用时 rankDeltaAvailable=false', () => {
+    // 历史视图/未传 previousRanks：即使维度与窗口看似适用，也不应把 null 当新上榜
+    expect(build({ filtered: [makeRepo({ fullName: 'a/one' })], previousRanks: null }).rankDeltaAvailable).toBe(false);
+    // 非 star-delta 维度
+    expect(
+      build({
+        dimension: 'new-repos',
+        filtered: [makeRepo({ fullName: 'a/one', createdAt: daysBefore(1) })],
+        previousRanks: new Map([['a/one', 3]]),
+      }).rankDeltaAvailable,
+    ).toBe(false);
+    // all 窗口
+    expect(
+      build({
+        window: 'all',
+        filtered: [makeRepo({ fullName: 'a/one' })],
+        previousRanks: new Map([['a/one', 3]]),
+      }).rankDeltaAvailable,
+    ).toBe(false);
   });
 
   it('不修改传入的仓库对象（名次变化写在副本上）', () => {

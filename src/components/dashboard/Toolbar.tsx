@@ -9,6 +9,7 @@ import {
   cn,
   formatRelativeTime,
 } from '@/lib/utils';
+import { isWindowSupportedForHistorical } from './historical-window';
 import { ThemeToggle } from '@/components/ui/ThemeToggle';
 import {
   AlertIcon,
@@ -140,17 +141,25 @@ export function Toolbar({
           <div className="flex items-center gap-1 rounded-xl border border-line bg-surface/50 p-1">
             {TIME_WINDOWS.map((item) => {
               const active = item === window;
+              // 历史快照只落库 daily/weekly/monthly：禁用而不是隐藏「全部」，
+              // 保持分段控件布局稳定，并用 title 解释为什么当前不可点。
+              const disabledInHistory =
+                historicalDate != null && !isWindowSupportedForHistorical(item);
               return (
                 <button
                   key={item}
                   type="button"
                   aria-pressed={active}
+                  disabled={disabledInHistory}
+                  aria-disabled={disabledInHistory}
+                  title={disabledInHistory ? '历史快照不支持「全部时间」窗口' : undefined}
                   onClick={() => onWindowChange(item)}
                   className={cn(
                     'focus-ring whitespace-nowrap rounded-lg px-3.5 py-2 text-[13px] font-medium transition',
                     active
                       ? 'bg-gradient-to-r from-accent to-accent-2 text-white shadow-sm shadow-accent/25'
                       : 'text-muted hover:bg-surface hover:text-ink',
+                    disabledInHistory && 'cursor-not-allowed opacity-40 hover:bg-transparent hover:text-muted',
                   )}
                 >
                   {WINDOWS[item].short}

@@ -130,6 +130,20 @@
 - **WHEN** 用户在历史视图中点击「快照」按钮
 - **THEN** 按钮处于禁用状态，不会触发写入
 
+### Requirement: 历史视图禁用全部时间与深链回退
+
+历史视图 MUST 禁用或隐藏「全部时间（all）」窗口选项；若采用禁用，MUST 通过提示说明历史快照不支持 `all`。深链同时包含 `date` 与 `window=all` 时，界面 MUST NOT 展示误导性空快照或进入错误态，SHOULD 自动回退到 `weekly` 并提示用户并清理 URL 中的 `window=all`。若服务端因历史 `all` 返回 400，界面 MUST 按同样方式回退提示而不是停留在错误页。
+
+#### Scenario: 历史视图禁用全部时间
+
+- **WHEN** 用户处于历史快照视图
+- **THEN** 工具栏的「全部」时间窗口按钮处于禁用状态并带有不支持 `all` 的原因提示
+
+#### Scenario: 历史深链包含全部时间
+
+- **WHEN** 用户打开 `/?date=2026-12-09&window=all`
+- **THEN** 页面自动按 `weekly` 窗口请求并展示该日周榜快照，提示用户已切换到「本周」，URL 中不再保留 `window=all`，且不展示空快照或错误态
+
 ### Requirement: 名次变化列的展示条件
 
 系统 SHALL 仅在后端声明名次变化适用（`rankDeltaAvailable=true`）、当前为实时视图且没有生效中的语言、topic 或关键词筛选时展示榜单的「名次变化」列。名次变化不适用时（筛选生效、历史快照视图、`all` 窗口或其他维度）MUST 隐藏该列，且 MUST NOT 将 `rankDelta=null` 渲染为「新上榜」；当列可见且某条 `rankDelta=null` 时，界面显示「新上榜」。

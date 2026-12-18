@@ -19,6 +19,11 @@ import { RepoDrawer } from './RepoDrawer';
 import { EmptyState, ErrorState, SkeletonBoard } from './States';
 import { ToastStack, type ToastMessage } from './Toast';
 import { shouldShowRankDelta } from './rank-column';
+import {
+  isHistoricalAllUnsupportedError,
+  isWindowSupportedForHistorical,
+  resolveWindowForView,
+} from './historical-window';
 import type { RankingsResponse, RepoDetailResponse, SnapshotResponse } from './types';
 import { HistoryIcon, AlertIcon } from '@/components/ui/icons';
 
@@ -101,10 +106,19 @@ export function DashboardView() {
   const pathname = usePathname();
   const searchParams = useSearchParams();
 
-  const timeWindow = parseWindowParam(searchParams.get('window'));
+  const requestedWindow = parseWindowParam(searchParams.get('window'));
   const dimension = parseDimensionParam(searchParams.get('dimension'));
   /** 历史快照日期；非法/未来日期已在上游解析时归零为 null */
   const date = parseDateParam(searchParams.get('date'));
+  /**
+   * 历史快照不支持 all：深链带 `date+window=all` 时解析为 weekly 作为实际请求窗口，
+   * 保证后续 queryKey / 渲染都不发送必然 400 的组合；实时视图的 all 保持原样。
+   */
+  const windowResolution = resolveWindowForView({
+    requestedWindow,
+    isHistorical: Boolean(date),
+  });
+  const timeWindow = windowResolution.window;
   const filters: FilterState = {
     language: searchParams.get('language') ?? '',
     topic: searchParams.get('topic') ?? '',
@@ -180,6 +194,30 @@ export function DashboardView() {
   const dismissToast = useCallback((id: number) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
+
+  /**
+   * 深链 `date=...&window=all` 自动纠正：提示用户并清理 URL 中不受支持的 window=all。
+   * 用 ref 记录已提示过的「日期:all」组合，避免 React 重渲染或严格模式下重复弹 toast；
+   * 当 URL 不再处于纠正态时重置，确保用户再次通过外部导航打开同类深链仍能得到提示。
+   */
+  const correctedHistoricalAllRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!windowResolution.correctedFromHistoricalAll || !date) {
+      correctedHistoricalAllRef.current = null;
+      return;
+    }
+    const key = `${date}:all`;
+    if (correctedHistoricalAllRef.current === key) return;
+    correctedHistoricalAllRef.current = key;
+    pushToast('info', '历史快照不支持「全部时间」，已切换到「本周」视图');
+    // weekly 是默认窗口，移除参数后 URL 更干净，也避免刷新后重复触发纠正
+    updateParams({ window: undefined });
+  }, [
+    windowResolution.correctedFromHistoricalAll,
+    date,
+    pushToast,
+    updateParams,
+  ]);
 
   // ---------------------------------------------------------------------
   // 榜单数据请求
@@ -322,6 +360,18 @@ export function DashboardView() {
         ) {
           pushToast('error', `${error.message}，已切回实时视图`);
           updateParams({ date: undefined });
+          return;
+        }
+        // 历史 all 的 400 同样不是服务故障：兜底回退到 weekly 并提示，
+        // 而不是把页面停在错误态（正常路径下 resolveWindowForView 已提前避免发送该请求）。
+        if (
+          isHistoricalAllUnsupportedError(
+            status,
+            error instanceof Error ? error.message : undefined,
+          )
+        ) {
+          pushToast('info', '历史快照不支持「全部时间」，已切换到「本周」视图');
+          updateParams({ window: undefined });
           return;
         }
         setStatus('error');
@@ -631,6 +681,12 @@ export function DashboardView() {
    * 所以谁后选谁赢：后选的维度/窗口把另一个自动纠正到最近的合法值，并给一条 info 提示。
    */
   const handleWindowChange = (nextWindow: TimeWindow) => {
+    // 历史视图不支持 all：按钮已禁用，这里再兜底一次（键盘/程序化触发），
+    // 只提示不写 URL，避免把页面带进必然 400 的状态。
+    if (isHistorical && !isWindowSupportedForHistorical(nextWindow)) {
+      pushToast('info', '历史快照不支持「全部时间」，请选择今日 / 本周 / 本月');
+      return;
+    }
     if (nextWindow === 'all' && dimension === 'new-repos') {
       updateParams({ window: 'all', dimension: undefined });
       pushToast('info', '「全部时间」不区分新建仓库，已切换回 Star 增量榜');
@@ -640,6 +696,8 @@ export function DashboardView() {
   };
 
   const handleDimensionChange = (nextDimension: RankingDimension) => {
+    // timeWindow 已由 resolveWindowForView 纠正过，历史模式下不会出现 all；
+    // 实时 all + new-repos 的既有联动保持原样。
     if (nextDimension === 'new-repos' && timeWindow === 'all') {
       updateParams({ dimension: 'new-repos', window: 'monthly' });
       pushToast('info', '「全部时间」不区分新建仓库，已切到本月');

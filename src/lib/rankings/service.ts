@@ -120,6 +120,20 @@ export class SnapshotUnavailableError extends Error {
 }
 
 /**
+ * 历史快照视图不支持 `all` 窗口。
+ *
+ * 为什么不能复用 SnapshotDateNotFoundError：历史快照只落库 daily/weekly/monthly
+ * （Cron 不采集 all），把 `date + window=all` 当成「该日期没有快照」会让用户误以为
+ * 换一天就能看，实际任何一天都不支持；这是查询语义错误，API 应映射 400 而非 404。
+ */
+export class HistoricalAllWindowUnsupportedError extends Error {
+  constructor() {
+    super('历史快照不支持「全部时间（all）」窗口，请选择 daily、weekly 或 monthly');
+    this.name = 'HistoricalAllWindowUnsupportedError';
+  }
+}
+
+/**
  * 请求的历史日期没有任何快照数据。
  * API 层据此返回 404（日期合法但从未采集），与「参数非法」（400）区分开。
  */
@@ -804,6 +818,7 @@ function buildMinimalRepo(row: {
  * 这是已接受的时间错配：为历史元数据单独建表会让存储成倍增长，而语言/topics 极少变化。
  *
  * @throws InvalidQueryError 日期格式非法、不是真实日期或晚于今天
+ * @throws HistoricalAllWindowUnsupportedError 历史视图请求了不支持的 `all` 窗口
  * @throws SnapshotDateNotFoundError 该日期没有任何已落库的快照
  */
 export async function getHistoricalDashboardData(
@@ -814,6 +829,12 @@ export async function getHistoricalDashboardData(
   const limit = normaliseLimit(params.limit);
   const date = normaliseSnapshotDate(params.date);
   const filters = normaliseFilters(params);
+
+  // 必须在读取快照表之前判定：历史 all 是「窗口不支持」而非「该日无快照」，
+  // 即使该日期没有任何快照，也应返回可解释的 400 而不是误导性的 404。
+  if (window === 'all') {
+    throw new HistoricalAllWindowUnsupportedError();
+  }
 
   const rows = await getRankedSnapshotForDate(window, date);
   if (rows.length === 0) {

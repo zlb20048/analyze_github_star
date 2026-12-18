@@ -3,6 +3,7 @@ import { RepoNotFoundError } from '../github/search';
 import type { CachedResult, RepoRecord, TrendingEntry } from '../types';
 import { daysAgo } from '../utils';
 import {
+  HistoricalAllWindowUnsupportedError,
   InvalidQueryError,
   SnapshotDateNotFoundError,
   SnapshotUnavailableError,
@@ -1233,6 +1234,36 @@ describe('getHistoricalDashboardData 历史快照榜单', () => {
     expect(error).toBeInstanceOf(SnapshotDateNotFoundError);
     expect((error as SnapshotDateNotFoundError).date).toBe('2026-01-02');
     expect(dbMocks.getRepos).not.toHaveBeenCalled();
+  });
+
+  it('历史视图请求 window=all 抛专用错误且优先于「无快照」判断，不读取快照表', async () => {
+    // 故意让快照表返回空：如果校验顺序靠后，这里会变成 SnapshotDateNotFoundError(404)
+    dbMocks.getRankedSnapshotForDate.mockResolvedValue([]);
+
+    const error = await getHistoricalDashboardData({
+      date: '2026-01-02',
+      window: 'all',
+    }).catch((e) => e);
+
+    expect(error).toBeInstanceOf(HistoricalAllWindowUnsupportedError);
+    expect(error).not.toBeInstanceOf(SnapshotDateNotFoundError);
+    expect(error.message).toContain('历史快照');
+    expect(error.message).toContain('全部时间');
+    // 历史 all 在读取任何快照数据之前就被拒绝
+    expect(dbMocks.getRankedSnapshotForDate).not.toHaveBeenCalled();
+    expect(dbMocks.getRepos).not.toHaveBeenCalled();
+  });
+
+  it('实时 window=all 仍正常返回累计 star 榜单（历史 all 限制不波及实时）', async () => {
+    const alpha = makeRepo({ fullName: 'a/alpha', stars: 9000 });
+    upstreamMocks.searchRepos.mockResolvedValue(cached([alpha]));
+
+    const data = await getDashboardData({ window: 'all' });
+
+    expect(data.window).toBe('all');
+    expect(data.historical).toBe(false);
+    expect(data.items.map((item) => item.fullName)).toEqual(['a/alpha']);
+    expect(data.items[0]).toMatchObject({ delta: null, deltaSource: 'insufficient' });
   });
 
   it('实时路径返回 historical=false 与 snapshotDate=null', async () => {

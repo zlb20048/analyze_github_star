@@ -98,7 +98,7 @@ curl -X POST "https://<你的域名>/api/snapshot?window=weekly" -H "Authorizati
 
 Worker 页面 → **Triggers（触发器）→ Cron Triggers**，应能看到 `17 2 * * *`，它来自 `wrangler.jsonc` 的 `triggers.crons`，部署时自动生效。
 
-它的作用是每天抓一次快照写进 D1（`worker.ts` 的 `scheduled` 依次跑 daily / weekly / monthly）。没有历史快照时页面只能用 Trending 的官方增量，`rankDelta`（名次涨跌）也永远是 `—`。
+它的作用是每天抓一次快照写进 D1（`worker.ts` 的 `scheduled` 依次跑 daily / weekly / monthly）。因此历史快照只支持今日 / 本周 / 本月三个窗口，不支持「全部时间（all）」。没有历史快照时页面只能用 Trending 的官方增量，`rankDelta`（名次涨跌）也永远是 `—`。
 
 ## 步骤 6：首次部署与验收
 

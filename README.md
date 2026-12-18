@@ -6,7 +6,7 @@
 - **增量口径可解释**：快照差值 > Trending 官方增量 > 数据不足，界面会明确标注「官方」徽标或「—」。
 - **全站追踪池**：每日按总 star 取前 1000 个仓库写入快照，并用本地差分预计算全站增量榜；这样即使老仓库不在 Trending、也不是窗口内新建，其暴涨仍能进入榜单。
 - **完整交互**：URL 可复现筛选、仓库详情抽屉、明暗主题、骨架屏 / 错误重试 / 空态 / 过期提示。
-- **历史回看**：快照按天积累后，工具栏可直接选择历史日期回看当日榜单（历史视图不显示增量、禁用写入快照）。
+- **历史回看**：快照按天积累后，工具栏可直接选择历史日期回看当日榜单（历史视图不显示增量、禁用写入快照，且不支持「全部时间」窗口；历史模式禁用该选项，深链带 `window=all` 会自动回退到本周并提示）。
 
 ## 技术栈
 
@@ -41,7 +41,7 @@ npm run preview
 # 5. 单元测试（增量计算、聚合、图表数据转换、快照名次一致性、名次变化列展示条件、接口鉴权/限流与缓存上限）
 npm test
 
-# 6. 端到端冒烟（首屏出数据、切窗口、筛选、详情抽屉、历史快照视图）
+# 6. 端到端冒烟（首屏出数据、切窗口、筛选、详情抽屉、历史快照视图与历史 all 深链）
 npm run test:e2e
 # 想直接验证线上部署：E2E_BASE_URL=https://<worker>.workers.dev npm run test:e2e
 ```
@@ -68,7 +68,7 @@ npm run test:e2e
 2. **Trending 官方增量（`trending`）**：快照历史不足时，使用 GitHub Trending 页面给出的「stars today / this week / this month」，界面显示「官方」徽标。
 3. **数据不足（`insufficient`）**：两者都没有时 `delta = null`，界面显示「—」而不是 0，避免把「不知道」误读成「没增长」。
 
-`all` 窗口表示累计 Star，不做增量计算（`delta` 恒为 `null`），榜单按当前 star 降序。`coverageDays` 表示快照已覆盖的天数，不足窗口长度时页面顶部会提示「历史数据积累中」。
+`all` 窗口表示累计 Star，不做增量计算（`delta` 恒为 `null`），榜单按当前 star 降序；该窗口仅用于实时视图，历史快照视图不支持 `all`（Cron 与快照脚本只采集 `daily`/`weekly`/`monthly`）。`coverageDays` 表示快照已覆盖的天数，不足窗口长度时页面顶部会提示「历史数据积累中」。
 
 ### 快照表结构（D1 / SQLite 方言）
 
@@ -95,7 +95,7 @@ http_cache (key PK, payload, fetched_at, expires_at)
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/rankings` | 榜单主接口。参数：`window=daily\|weekly\|monthly\|all`（默认 `weekly`）、`dimension=star-delta\|new-repos\|language\|topic\|owner`（默认 `star-delta`）、`language`、`topic`、`keyword`（去空白后长度 ≤ 64 且受各自字符集限制，非法返回 400）、`limit`（默认 20，收敛到 1–50）、`date=YYYY-MM-DD`（历史快照）。返回 `DashboardData` + `total` / `limit` / `windowLabel` / `deltaSource` / `deltaSources`。非法 `window` / `dimension` / `date` / 筛选参数返回 400；`date` 合法但当天没有快照返回 404。按客户端 IP 限流 120 次/60 秒（优先 `cf-connecting-ip`，否则 `x-forwarded-for` 首段），超限返回 429 + `Retry-After`（进程内 per-isolate 计数，多实例下上限按实例数近似放大）。`degraded`（`boolean`）为 `true` 表示 Trending 与 Search 两条上游全部失败，此时 `updatedAt` 为空字符串；与 `stale`（是否用了过期缓存）是两个独立字段。`rankDeltaAvailable`（`boolean`）表示名次变化是否适用：仅实时、非 `all`、`star-delta`、无筛选且读取了历史名次时为 `true`（此时 `rankDelta=null` 表示新上榜），否则为 `false` 且 `rankDelta` 恒为 `null`（不适用，前端隐藏该列）。带 `date` 时响应中 `historical: true`、`snapshotDate` 为该日、所有 `delta` 为 `null`、`rankDeltaAvailable=false`（历史快照只存当日名次与总量，没有增量口径；`new-repos` 的窗口内新建以该 `date` 为锚点）。 |
+| GET | `/api/rankings` | 榜单主接口。参数：`window=daily\|weekly\|monthly\|all`（默认 `weekly`）、`dimension=star-delta\|new-repos\|language\|topic\|owner`（默认 `star-delta`）、`language`、`topic`、`keyword`（去空白后长度 ≤ 64 且受各自字符集限制，非法返回 400）、`limit`（默认 20，收敛到 1–50）、`date=YYYY-MM-DD`（历史快照）。返回 `DashboardData` + `total` / `limit` / `windowLabel` / `deltaSource` / `deltaSources`。非法 `window` / `dimension` / `date` / 筛选参数返回 400；`date` 合法但当天没有快照返回 404。按客户端 IP 限流 120 次/60 秒（优先 `cf-connecting-ip`，否则 `x-forwarded-for` 首段），超限返回 429 + `Retry-After`（进程内 per-isolate 计数，多实例下上限按实例数近似放大）。`degraded`（`boolean`）为 `true` 表示 Trending 与 Search 两条上游全部失败，此时 `updatedAt` 为空字符串；与 `stale`（是否用了过期缓存）是两个独立字段。`rankDeltaAvailable`（`boolean`）表示名次变化是否适用：仅实时、非 `all`、`star-delta`、无筛选且读取了历史名次时为 `true`（此时 `rankDelta=null` 表示新上榜），否则为 `false` 且 `rankDelta` 恒为 `null`（不适用，前端隐藏该列）。带 `date` 时响应中 `historical: true`、`snapshotDate` 为该日、所有 `delta` 为 `null`、`rankDeltaAvailable=false`（历史快照只存当日名次与总量，没有增量口径；`new-repos` 的窗口内新建以该 `date` 为锚点）。历史快照仅支持 `daily`/`weekly`/`monthly`：`date` 与 `window=all` 同时出现返回 400，`error` 为「历史快照不支持「全部时间（all）」窗口，请选择 daily、weekly 或 monthly」，`validWindows` 仅含 `daily`/`weekly`/`monthly`，且校验优先于「该日期没有快照」的 404（实时 `window=all` 不受影响）；界面在历史模式下禁用「全部」选项（带 `aria-disabled` 与原因 `title`），深链带 `window=all` 时自动回退到本周、toast 提示并清理 URL，若仍收到历史 all 的 400 也按同样方式回退而非进入错误态。 |
 | GET | `/api/repos/[...slug]` | 仓库详情，`slug = owner/name`，可选 `window`。返回 `{ fullName, repo, window, history, delta, deltaSource }`；不存在返回 404。 |
 | GET | `/api/history` | 快照序列。参数：`fullName=owner/name`、`days`（1–365，默认 30）。无快照返回 `points: []` 而非报错。 |
 | POST | `/api/snapshot` | 抓取并写入快照。`window` 可放查询串或请求体（查询串优先），默认 `weekly`；`universe=1` 时先刷新每日追踪池（按 star 取前 1000 仓写快照并重算当天增量榜，未配置 `GITHUB_TOKEN` 时只取 3 页），再基于刷新后的增量榜写入快照名次；带 `prune=1` 时顺带清理过期缓存（Daily Cron 用）。成功返回 `{ ok:true, window, date, repos, snapshots, sources, enriched }`，带 `universe=1` 时再加 `universe: { ok, requested, fetched, pages, deltaRanks, error? }`（`enriched = { attempted, succeeded, failed, skipped, budgetExhausted }` 是快照后元数据补全统计：单次最多尝试 10 个、并发 3、总预算 8 秒；`skipped` 含超限与预算耗尽未处理数量，`budgetExhausted` 区分是否因预算耗尽提前停止；补全失败/超时不影响快照成功语义）。仅同源请求允许，跨站 `Origin` 返回 403；配置 `SNAPSHOT_TOKEN` 后缺少或错误令牌返回 401；生产环境未配置令牌（`NEXTJS_ENV=production`、非本地 Host 且未设 `ALLOW_INSECURE_SNAPSHOT=1`）fail-closed 返回 503 `{ error }`；两条上游全部失败返回 503 `{ ok:false, error, sources }`；按 window 隔离的进程内防重入（不同窗口互不阻塞）。 |

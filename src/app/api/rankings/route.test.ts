@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { InvalidQueryError } from '@/lib/rankings/service';
+import { HistoricalAllWindowUnsupportedError, InvalidQueryError } from '@/lib/rankings/service';
 import { resetRateLimitState } from '@/lib/rate-limit';
 import { GET } from './route';
 
@@ -123,5 +123,68 @@ describe('GET /api/rankings 限流与筛选校验（P1-6）', () => {
     expect(serviceMocks.getDashboardData).toHaveBeenCalledTimes(1);
     // 400 不是成功响应，不应写入边缘缓存
     expect(fakeCache.store.size).toBe(0);
+  });
+});
+
+describe('GET /api/rankings 历史 all 窗口（P1-4）', () => {
+  it('历史 date+window=all 的专用错误映射为 400 与清晰文案，validWindows 不含 all', async () => {
+    serviceMocks.getHistoricalDashboardData.mockRejectedValueOnce(
+      new HistoricalAllWindowUnsupportedError(),
+    );
+
+    const response = await GET(makeRequest('?date=2026-12-09&window=all'));
+
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as {
+      error?: string;
+      validWindows?: string[];
+      validDimensions?: string[];
+    };
+    expect(body.error).toContain('历史快照');
+    expect(body.error).toContain('全部时间');
+    // 历史错误里不应把 all 再列为合法窗口，避免自相矛盾
+    expect(body.validWindows).toEqual(['daily', 'weekly', 'monthly']);
+    expect(body.validDimensions).toBeDefined();
+    expect(serviceMocks.getHistoricalDashboardData).toHaveBeenCalledTimes(1);
+    expect(serviceMocks.getHistoricalDashboardData).toHaveBeenCalledWith(
+      expect.objectContaining({ date: '2026-12-09', window: 'all' }),
+    );
+    expect(serviceMocks.getDashboardData).not.toHaveBeenCalled();
+    // 400 不是成功响应，不应写入边缘缓存
+    expect(fakeCache.store.size).toBe(0);
+    expect(fakeCache.stats.putCalls).toBe(0);
+  });
+
+  it('历史 date+window=all 不会走 404（服务层错误类型决定映射，而不是「该日期没有快照」）', async () => {
+    serviceMocks.getHistoricalDashboardData.mockRejectedValueOnce(
+      new HistoricalAllWindowUnsupportedError(),
+    );
+
+    const response = await GET(makeRequest('?date=1999-01-01&window=all'));
+
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error?: string; date?: string };
+    expect(body.date).toBeUndefined();
+    expect(fakeCache.store.size).toBe(0);
+    expect(fakeCache.stats.putCalls).toBe(0);
+  });
+
+  it('实时 window=all 仍正常查询并返回 200（历史限制不影响实时）', async () => {
+    serviceMocks.getDashboardData.mockResolvedValueOnce({
+      window: 'all',
+      items: [],
+      total: 0,
+    });
+
+    const response = await GET(makeRequest('?window=all'));
+
+    expect(response.status).toBe(200);
+    expect(serviceMocks.getDashboardData).toHaveBeenCalledTimes(1);
+    expect(serviceMocks.getDashboardData).toHaveBeenCalledWith(
+      expect.objectContaining({ window: 'all' }),
+    );
+    expect(serviceMocks.getHistoricalDashboardData).not.toHaveBeenCalled();
+    const body = (await response.json()) as { window?: string };
+    expect(body.window).toBe('all');
   });
 });

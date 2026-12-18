@@ -11,6 +11,13 @@ export const WINDOWS: Record<TimeWindow, { days: number; label: string; short: s
 /** 合法窗口列表，供 API 校验与 UI 渲染复用 */
 export const TIME_WINDOWS: TimeWindow[] = ['daily', 'weekly', 'monthly', 'all'];
 
+/**
+ * 历史快照实际落库的窗口。
+ * Cron 与手动快照脚本只采集 daily/weekly/monthly，`ranks` 表不存在 all 记录，
+ * 因此历史视图仅支持这三个窗口；单独导出供服务层、API 错误响应与前端禁用逻辑复用。
+ */
+export const HISTORICAL_WINDOWS: TimeWindow[] = ['daily', 'weekly', 'monthly'];
+
 /** 合法维度列表 */
 export const DIMENSIONS = ['star-delta', 'new-repos', 'language', 'topic', 'owner'] as const;
 

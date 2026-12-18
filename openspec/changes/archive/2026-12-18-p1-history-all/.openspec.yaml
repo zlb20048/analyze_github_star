@@ -1,0 +1,3 @@
+schema: spec-driven
+created: 2026-12-18
+goal: 明确历史快照视图不支持 all 窗口：UI 禁用并处理深链，服务层返回专用错误、API 映射 400，实时 all 保持不变

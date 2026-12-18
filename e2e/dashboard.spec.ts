@@ -251,6 +251,38 @@ test.describe('历史快照视图', () => {
     await expect(page.getByText(/历史快照 · /)).toHaveCount(0);
   });
 
+  test('历史深链带 window=all 时自动回退到本周并禁用全部选项（P1-4）', async ({
+    page,
+    request,
+  }) => {
+    const res = await request.get('/api/snapshot-dates');
+    const body = (await res.json().catch(() => null)) as { dates?: unknown } | null;
+    const dates = Array.isArray(body?.dates)
+      ? body.dates.filter((item): item is string => typeof item === 'string')
+      : [];
+    test.skip(dates.length === 0, '本地还没有快照，跳过历史深链用例');
+
+    const targetDate = dates[0];
+    await page.goto(`/?window=all&date=${targetDate}`);
+
+    // 深链中的 window=all 会被清理，实际按 weekly 发起请求并正常展示历史快照，
+    // 不能落入 404/400 错误态，也不能显示误导性的空快照。
+    await expect(page).toHaveURL(new RegExp(`date=${targetDate}`));
+    await expect(page).not.toHaveURL(/window=all/);
+    await expect(page.getByText(/历史快照 · /).first()).toBeVisible({
+      timeout: FIRST_PAINT_TIMEOUT,
+    });
+    await expect(page.locator('tbody tr').first()).toBeVisible({ timeout: FIRST_PAINT_TIMEOUT });
+
+    // 历史模式下「全部」窗口按钮禁用，且当前生效的是回退窗口「本周」
+    const windowGroup = page.getByRole('group', { name: '时间窗口' });
+    await expect(windowGroup.getByRole('button', { name: '全部' })).toBeDisabled();
+    await expect(windowGroup.getByRole('button', { name: '本周' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+  });
+
   test('没有可用快照日期时工具栏不渲染历史入口', async ({ page }) => {
     // 拦截为空数组：本用例专门验证「空列表就不渲染入口」，
     // 不能依赖当次数据库恰好没有快照（自动快照可能刚写入今天）。

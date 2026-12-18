@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { DEFAULT_EDGE_TTL_SECONDS, HISTORY_EDGE_TTL_SECONDS, withEdgeCache } from '@/lib/edge-cache';
 import { enforceRateLimit } from '@/lib/rate-limit';
 import {
+  HistoricalAllWindowUnsupportedError,
   MAX_FILTER_LENGTH,
   SnapshotDateNotFoundError,
   getDashboardData,
@@ -11,7 +12,7 @@ import {
 } from '@/lib/rankings/service';
 import type { DashboardParams } from '@/lib/rankings/service';
 import type { RankingDimension, TimeWindow } from '@/lib/types';
-import { DIMENSIONS, TIME_WINDOWS } from '@/lib/utils';
+import { DIMENSIONS, HISTORICAL_WINDOWS, TIME_WINDOWS } from '@/lib/utils';
 
 /** 使用 Node 运行时：service 走 nodejs_compat（D1 绑定、node:async_hooks 等） */
 export const runtime = 'nodejs';
@@ -47,10 +48,14 @@ function optionalText(value: string | null): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-/** 400 响应：附带合法取值，方便调用方自诊断 */
-function badRequest(message: string): NextResponse {
+/**
+ * 400 响应：附带合法取值，方便调用方自诊断。
+ * `validWindows` 可覆盖：历史快照不支持 all 时只应列出实际可用的三个窗口，
+ * 否则错误体一边说不支持 all 一边把 all 列为合法值会自相矛盾。
+ */
+function badRequest(message: string, validWindows: TimeWindow[] = TIME_WINDOWS): NextResponse {
   return NextResponse.json(
-    { error: message, validWindows: TIME_WINDOWS, validDimensions: DIMENSIONS },
+    { error: message, validWindows, validDimensions: DIMENSIONS },
     { status: 400 },
   );
 }
@@ -127,6 +132,11 @@ async function computeRankings(request: Request): Promise<NextResponse> {
       : await getDashboardData(params);
     return NextResponse.json(data);
   } catch (error) {
+    if (error instanceof HistoricalAllWindowUnsupportedError) {
+      // 历史 all 是查询语义错误（400），与「该日期没有快照」（404）明确区分；
+      // 服务层已保证在读取快照之前抛出，因此即使日期无快照也会先命中这里。
+      return badRequest(error.message, HISTORICAL_WINDOWS);
+    }
     if (error instanceof SnapshotDateNotFoundError) {
       // 400 与 404 分开：日期合法但从未采集，前端应提示「该日期无快照」而不是「参数错误」
       return NextResponse.json(

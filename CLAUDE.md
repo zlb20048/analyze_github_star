@@ -15,8 +15,8 @@ npm run dev          # 开发服务器（默认 3000，可用 -- -p 3939 换端�
 npm run preview      # opennextjs-cloudflare build + wrangler dev（真实 Worker 运行时 + 本地 D1）
 npm run deploy       # 构建并部署到 Cloudflare（需先 wrangler login 并填好 database_id）
 npm run build        # 仅 Next 生产构建（Node 侧检查用，不产出 Worker 包）
-npm test             # vitest 全量（16 个文件 / 246 用例，lib 层 + 前端纯函数 + API 路由单测，mock 上游/DB，不碰网络）
-npm run test:e2e     # Playwright 冒烟（9 条链路，含历史快照视图与追踪池提示；需本地 dev server 或 E2E_BASE_URL）
+npm test             # vitest 全量（18 个文件 / 261 用例，lib 层 + 前端纯函数 + 组件/API 路由单测，mock 上游/DB，不碰网络）
+npm run test:e2e     # Playwright 冒烟（10 条链路，含历史快照视图、历史 all 深链与追踪池提示；需本地 dev server 或 E2E_BASE_URL）
 npx tsc --noEmit -p .  # 类型检查（提交前必跑）
 npm run snapshot     # 通过 HTTP 触发 /api/snapshot，默认 daily/weekly/monthly
 npm run snapshot -- --window=weekly   # 只跑单个窗口
@@ -100,6 +100,7 @@ GitHub Search API ──────────────► src/lib/github/s
 - 只有一天的数据点 ⇒ `delta` 恒 `null`、`deltaSource` 恒 `insufficient`、`rankDelta` 恒 `null`、`rankDeltaAvailable` 恒 `false`；`sortRanked` 会自动退回 star 降序 + fullName 升序，不需要额外排序。`new-repos` 维度的「窗口内新建」以所选 `date` 为锚点（`buildRanking` 的 `anchorDate`），不是今天。
 - 响应带 `historical: true` 与 `snapshotDate`；实时路径显式返回 `historical: false`、`snapshotDate: null`（两个字段在 `DashboardData` 里都是**必填**）。
 - 日期校验（`normaliseSnapshotDate`）：形状 `YYYY-MM-DD`、真实日历日（`2026-02-31` 用「解析后回写比对」识别）、不晚于今天（UTC）→ 否则 400；日期合法但无快照 → `SnapshotDateNotFoundError` → 404。前端遇到 404 会 toast 提示并自动移除 `date` 回到实时，**不能停在错误态**。
+- 历史视图不支持 `all` 窗口（Cron/快照脚本只采集 daily/weekly/monthly，`ranks` 没有 all 记录）：`getHistoricalDashboardData` 对 `window=all` 抛 `HistoricalAllWindowUnsupportedError`（文案「历史快照不支持「全部时间（all）」窗口，请选择 daily、weekly 或 monthly」），且在读取快照表前判定，**优先于 404**；`/api/rankings` 映射为 400（`validWindows` 只列 `HISTORICAL_WINDOWS = daily/weekly/monthly`）。实时 `window=all` 不受影响。前端 `historical-window.ts` 纯函数负责判定与深链回退：历史模式工具栏禁用「全部」（`disabled`/`aria-disabled` + 原因 `title`），`date=...&window=all` 自动按 `weekly` 请求、toast 提示「历史快照不支持「全部时间」，已切换到「本周」视图」并清理 URL 中的 `window=all`；若仍收到历史 all 的 400 也按同样方式回退，不进入错误态。
 - 边缘缓存 TTL：历史 300 秒（`HISTORY_EDGE_TTL_SECONDS`），实时 30 秒；缓存键天然含 `date`。历史响应里 `sources.trending/search` 被刻意置为 `true`（前端用它判断上游故障），判断数据量要看 `sources.snapshots`。
 
 ### 缓存与限流
@@ -136,7 +137,7 @@ GitHub Search API ──────────────► src/lib/github/s
 - 补全写进 `repos` 表，而候选池是每次按上游实时响应现拼的，所以 `loadRepoPool` 末尾必须用 `getRepos()` 把库内记录**回填**到 Trending 独有仓库上（`fillFromStored`，只填空缺字段，不覆盖上游的 star/fork/description）。漏了这一步，补全只对详情抽屉生效，榜单/年龄散点图里这些仓库仍显示「元数据缺失」。
 
 ## API 契约
-- `GET /api/rankings?window=&dimension=&language=&topic=&keyword=&limit=&date=` → `DashboardResult`（`DashboardData` + `total/limit/windowLabel/deltaSource/deltaSources`），定义在 `src/lib/rankings/service.ts`。非法 `window`/`dimension`/`date` → 400 并回显合法值；`date` 合法但无快照 → 404 `{error:'该日期没有快照', date}`；`limit` 收敛到 [1,50]，默认 20；筛选为 AND、大小写不敏感，且 `language`/`topic`/`keyword` 去空白后长度 ≤ 64 并受各自字符集限制（route 预校验长度、service 校验长度与字符集，非法 → 400 且不触上游）。入口限流超限 → 429 JSON + `Retry-After`。`DashboardData.degraded`（必填 `boolean`）为 `true` 表示 Trending 与 Search 两条上游**全部**失败（含缓存也救不回）——此时 `updatedAt` 为空字符串，前端必须渲染错误态而不是伪装成「实时空数据」；只要有一条上游成功就是 `false`，与 `stale`（是否在用过期缓存）是两个独立维度。
+- `GET /api/rankings?window=&dimension=&language=&topic=&keyword=&limit=&date=` → `DashboardResult`（`DashboardData` + `total/limit/windowLabel/deltaSource/deltaSources`），定义在 `src/lib/rankings/service.ts`。非法 `window`/`dimension`/`date` → 400 并回显合法值；`date` + `window=all` → 400 `{error:'历史快照不支持「全部时间（all）」窗口，请选择 daily、weekly 或 monthly', validWindows:['daily','weekly','monthly'], validDimensions}`，且在读取快照前判定、优先于 404（实时 `window=all` 不受影响）；`date` 合法但无快照（受支持窗口）→ 404 `{error:'该日期没有快照', date}`；`limit` 收敛到 [1,50]，默认 20；筛选为 AND、大小写不敏感，且 `language`/`topic`/`keyword` 去空白后长度 ≤ 64 并受各自字符集限制（route 预校验长度、service 校验长度与字符集，非法 → 400 且不触上游）。入口限流超限 → 429 JSON + `Retry-After`。`DashboardData.degraded`（必填 `boolean`）为 `true` 表示 Trending 与 Search 两条上游**全部**失败（含缓存也救不回）——此时 `updatedAt` 为空字符串，前端必须渲染错误态而不是伪装成「实时空数据」；只要有一条上游成功就是 `false`，与 `stale`（是否在用过期缓存）是两个独立维度。
 - `GET /api/snapshot-dates` → `{ dates: string[] }`（降序、最多 90 个，来自 `ranks` 表里存在名次的日期；空库返回 `[]`）；读取失败 → 500 `{error, detail}`。前端据此决定是否渲染历史入口。
 - `GET /api/repos/[...slug]`（slug = `owner/name`）→ `{ fullName, repo, window, history, delta, deltaSource }`，未收录返回 404。
 - `GET /api/history?fullName=&days=` → `{ fullName, days, points }`，无快照返回空数组。
@@ -150,7 +151,7 @@ GitHub Search API ──────────────► src/lib/github/s
 ## 前端结构
 
 - `src/app/page.tsx` 是服务端壳，只负责 `<Suspense>` + 字体/metadata；`src/components/dashboard/DashboardView.tsx` 是唯一的客户端状态机，持有 `window/dimension/language/topic/keyword/date` 并**全部同步到 URL search params**（刷新、复制链接可复现状态）。
-- 历史视图：`date` 是 URL 状态的一部分（`parseDateParam` 三层校验：形状 / 真实日历日 / 不晚于今天，任一层不过就当未指定）。`availableDates` 来自 `/api/snapshot-dates`（失败静默、空数组则不渲染入口），首次榜单成功后再补拉一次，避免惰性快照刚写入的新日期要等刷新。历史态下：工具栏状态区换成「历史快照 · 日期 + 返回实时」、快照按钮禁用、自动快照 effect 提前 return、`showRankDelta` 关闭（否则 null 会渲染成「新上榜」）、条形图强制 `metric='stars'`、六维雷达卡隐藏（六维全含增量，历史全 0 会畸形）、KPI 增量显示「—」。筛选态同样通过 `shouldShowRankDelta` 隐藏名次变化列：历史态或 `hasActiveFilters` 为真立即隐藏，非 `star-delta` 维度或 `all` 窗口前置隐藏，切换参数后旧响应（响应所属 `window`/`dimension` 与当前请求不一致）在等新数据期间也保持隐藏；服务端返回 `rankDeltaAvailable` 时以其为准，旧服务端缺省该字段时回退到 `star-delta` + 非 `all` 判断。
+- 历史视图：`date` 是 URL 状态的一部分（`parseDateParam` 三层校验：形状 / 真实日历日 / 不晚于今天，任一层不过就当未指定）。`availableDates` 来自 `/api/snapshot-dates`（失败静默、空数组则不渲染入口），首次榜单成功后再补拉一次，避免惰性快照刚写入的新日期要等刷新。历史态下：工具栏状态区换成「历史快照 · 日期 + 返回实时」、快照按钮禁用、自动快照 effect 提前 return、`showRankDelta` 关闭（否则 null 会渲染成「新上榜」）、条形图强制 `metric='stars'`、六维雷达卡隐藏（六维全含增量，历史全 0 会畸形）、KPI 增量显示「—」、窗口控件禁用「全部」（带 `aria-disabled` 与原因 `title`）且深链 `window=all` 自动回退 `weekly`、toast 提示并清理 URL。筛选态同样通过 `shouldShowRankDelta` 隐藏名次变化列：历史态或 `hasActiveFilters` 为真立即隐藏，非 `star-delta` 维度或 `all` 窗口前置隐藏，切换参数后旧响应（响应所属 `window`/`dimension` 与当前请求不一致）在等新数据期间也保持隐藏；服务端返回 `rankDeltaAvailable` 时以其为准，旧服务端缺省该字段时回退到 `star-delta` + 非 `all` 判断。
 - 图表组件在 `src/components/charts/`，**纯展示**：只通过 props 接收数据，不 fetch、不读全局状态；空数据渲染空态（`ChartEmpty`），不画零值图形。数据转换纯函数在 `transforms.ts`，有单测。
 - `Chart.tsx` 统一封装 ECharts 按需引入、明暗主题 token、`ResizeObserver` 与 `dispose()`；新增图表类型时在这里补充按需 import，不要整体引入 `echarts`。
 - 详情抽屉 `RepoDrawer.tsx` 自行请求 `/api/repos/...` 绘制 `TrendAreaChart`；打开/关闭不得丢失筛选与滚动位置。

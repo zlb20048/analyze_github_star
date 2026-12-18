@@ -115,9 +115,22 @@ export function checkRateLimit(
  *
  * 抽成返回 Response 的函数而不是在 route 内联，是为了让 vitest 直接验证
  * 429 状态码与响应头（route.ts 依赖 `@/` 别名，当前单测配置不直接导入路由文件）。
+ *
+ * `scope` 为路由命名空间前缀：每个路由使用独立的计数桶，避免高频打开仓库详情
+ * 把榜单接口的额度一起打满（P2 评审观察）。同一 IP 在不同 scope 下互不影响，
+ * 但仍共享同一张有界计数表（容量按 `scope:ip` 条目数计算）。
+ *
+ * @param headers 请求头，用于提取客户端 IP
+ * @param scope 路由命名空间，例如 `rankings` / `repos`；缺省归入 `default`
+ * @param now 当前时间戳（毫秒），可注入以便单测确定性验证
  */
-export function enforceRateLimit(headers: Headers, now: number = Date.now()): Response | null {
-  const result = checkRateLimit(getClientIp(headers), now);
+export function enforceRateLimit(
+  headers: Headers,
+  scope: string = 'default',
+  now: number = Date.now(),
+): Response | null {
+  const normalizedScope = scope.trim() || 'default';
+  const result = checkRateLimit(`${normalizedScope}:${getClientIp(headers)}`, now);
   if (result.allowed) return null;
   return new Response(JSON.stringify({ error: '请求过于频繁，请稍后重试' }), {
     status: 429,

@@ -75,16 +75,29 @@ describe('GET /api/health 配置告警（P1-5）', () => {
     expect(raw).not.toContain(TEST_TOKEN);
   });
 
-  it('数据库探测失败时返回 503，不返回 warnings 字段', async () => {
-    dbMocks.getDbStats.mockRejectedValueOnce(new Error('db down'));
+  it('数据库探测失败时返回 503 脱敏响应与 requestId，不返回 warnings/detail', async () => {
+    dbMocks.getDbStats.mockRejectedValueOnce(new Error('D1_ERROR: secret db down'));
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
 
     const response = await GET();
+    const call = error.mock.calls[0];
     error.mockRestore();
 
     expect(response.status).toBe(503);
-    const body = (await response.json()) as { ok: boolean; warnings?: unknown };
+    const body = (await response.json()) as {
+      ok: boolean;
+      error?: string;
+      requestId?: string;
+      detail?: string;
+      warnings?: unknown;
+    };
     expect(body.ok).toBe(false);
+    expect(body.error).toBe('数据库不可用');
+    expect(typeof body.requestId).toBe('string');
+    expect(body.detail).toBeUndefined();
     expect(body.warnings).toBeUndefined();
+    expect(JSON.stringify(body)).not.toContain('secret db down');
+    expect(String(call?.[0])).toContain('api/health');
+    expect(String(call?.[0])).toContain(`requestId=${body.requestId as string}`);
   });
 });

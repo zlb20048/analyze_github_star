@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { pruneHttpCache } from '@/lib/db';
+import { createInternalErrorResponse } from '@/lib/api-errors';
 import {
   SnapshotUnavailableError,
   fetchAndPersistSnapshot,
@@ -141,8 +142,11 @@ export async function POST(request: Request): Promise<NextResponse> {
         { status: 503 },
       );
     }
-    console.error('[api/snapshot] 快照写入失败：', error);
-    const detail = error instanceof Error ? error.message : String(error);
-    return NextResponse.json({ error: '快照写入失败', detail }, { status: 500 });
+    // 两个上游全失败的 503 属于可公开业务语义；其余未预期异常脱敏处理（P2-1）
+    return createInternalErrorResponse({
+      tag: 'api/snapshot',
+      message: '快照写入失败',
+      error,
+    });
   }
 }

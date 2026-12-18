@@ -13,6 +13,7 @@ import {
   getRanksDates,
   getRepo,
   getRepos,
+  getUniverseRefreshRecord,
   getUniverseRefreshedAt,
   markUniverseRefreshed,
   pruneDeltaRanks,
@@ -20,6 +21,7 @@ import {
   pruneUniverseSnapshots,
   readHttpCache,
   recordSnapshots,
+  recordUniverseMembers,
   recordUniverseSnapshots,
   replaceDeltaRanks,
   resetHttpCachePruneThrottle,
@@ -143,6 +145,54 @@ describe('upsertRepos partial 语义 (P0-1)', () => {
     expect(row?.createdAt).toBeNull();
     expect(row?.topics).toEqual([]);
     expect(row?.stars).toBe(100);
+  });
+
+  it('partial=true 时 description/language 为空串或 null 不覆盖已有真实值（P2-4）', async () => {
+    await upsertRepos([
+      makeFullRepo({
+        fullName: 'octocat/e',
+        description: '真实描述',
+        language: 'TypeScript',
+      }),
+    ]);
+
+    await upsertRepos(
+      [
+        makeTrendingRepo({
+          fullName: 'octocat/e',
+          description: '',
+          language: null,
+          stars: 321,
+        }),
+      ],
+      { partial: true },
+    );
+
+    const row = await getRepo('octocat/e');
+    expect(row?.description).toBe('真实描述');
+    expect(row?.language).toBe('TypeScript');
+    // 页面能确定的 star 仍然更新
+    expect(row?.stars).toBe(321);
+  });
+
+  it('partial=true 时新的非空 description/language 仍会覆盖旧值', async () => {
+    await upsertRepos([
+      makeFullRepo({ fullName: 'octocat/f', description: '旧描述', language: 'Go' }),
+    ]);
+    await upsertRepos(
+      [
+        makeTrendingRepo({
+          fullName: 'octocat/f',
+          description: '新描述',
+          language: 'Rust',
+        }),
+      ],
+      { partial: true },
+    );
+
+    const row = await getRepo('octocat/f');
+    expect(row?.description).toBe('新描述');
+    expect(row?.language).toBe('Rust');
   });
 });
 
@@ -419,6 +469,63 @@ describe('delta_ranks 预计算与保留', () => {
     expect(rows.map((row) => row.delta)).toEqual([300, 100]);
   });
 
+  it('replaceDeltaRanks 批次中途失败时记录日志并抛错，同一窗口重跑可完整收敛（P2-5）', async () => {
+    const date = '2034-02-01';
+    const window = 'test-replace-failure';
+    const rows = Array.from({ length: 60 }, (_, index) => ({
+      fullName: `fail/r${index}`,
+      delta: 100 - index,
+      stars: 1_000,
+    }));
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let failSecondBatch = true;
+    const failingDriver: DbDriver = {
+      all: (sql, params) => sqlite.all(sql, params),
+      first: (sql, params) => sqlite.first(sql, params),
+      run: (sql, params) => sqlite.run(sql, params),
+      batch: async (statements) => {
+        // 第二批 INSERT（11 条）模拟 D1 批处理失败；DELETE + 前 49 条已经生效
+        if (
+          failSecondBatch &&
+          statements.some((statement) => statement.sql.includes('INSERT INTO delta_ranks')) &&
+          statements.length < 50
+        ) {
+          failSecondBatch = false;
+          throw new Error('batch exploded');
+        }
+        await sqlite.batch(statements);
+      },
+    };
+    setDbDriver(failingDriver);
+    try {
+      await expect(replaceDeltaRanks(date, window, rows)).rejects.toThrow('batch exploded');
+
+      const logged = errorLog.mock.calls.map(([message]) => String(message)).join('\n');
+      expect(logged).toContain(`date=${date}`);
+      expect(logged).toContain(`window=${window}`);
+      expect(logged).toContain(`rows=${rows.length}`);
+
+      const partial = await getLatestDeltaRanks(window, 100);
+      expect(partial.date).toBe(date);
+      expect(partial.rows.length).toBeGreaterThan(0);
+      expect(partial.rows.length).toBeLessThan(rows.length);
+
+      // 同日窗口重试先删后写，完整覆盖残留的部分行
+      await replaceDeltaRanks(date, window, [
+        { fullName: 'fail/retry-a', delta: 5, stars: 10 },
+        { fullName: 'fail/retry-b', delta: 3, stars: 9 },
+      ]);
+      const retried = await getLatestDeltaRanks(window, 100);
+      expect(retried.rows).toEqual([
+        { fullName: 'fail/retry-a', delta: 5, stars: 10 },
+        { fullName: 'fail/retry-b', delta: 3, stars: 9 },
+      ]);
+    } finally {
+      setDbDriver(sqlite);
+      errorLog.mockRestore();
+    }
+  });
+
   it('pruneDeltaRanks 删除保留期之前的行，保留期内与新数据不受影响', async () => {
     const window = 'test-prune';
     await replaceDeltaRanks(utcOffset(-20), window, [
@@ -439,8 +546,9 @@ describe('delta_ranks 预计算与保留', () => {
     expect(stats.latestDate).not.toBeNull();
   });
 
-  it('pruneUniverseSnapshots 只删除传入追踪池名单的过期快照，不碰候选池仓库', async () => {
-    await recordUniverseSnapshots(utcOffset(-200), [
+  it('pruneUniverseSnapshots 按历史成员清理过期快照，不碰候选池仓库', async () => {
+    const oldDate = utcOffset(-200);
+    await recordUniverseSnapshots(oldDate, [
       { fullName: 'pu/old', stars: 1, forks: 0, issues: 0 },
       { fullName: 'pu/candidate', stars: 1, forks: 0, issues: 0 },
     ]);
@@ -448,13 +556,105 @@ describe('delta_ranks 预计算与保留', () => {
       { fullName: 'pu/old', stars: 2, forks: 0, issues: 0 },
       { fullName: 'pu/fresh', stars: 3, forks: 0, issues: 0 },
     ]);
+    // old 曾在历史追踪池出现（即便后来掉出名单也要能被清理），fresh 当天仍在
+    await recordUniverseMembers(oldDate, ['pu/old']);
+    await recordUniverseMembers(utcOffset(-10), ['pu/fresh']);
 
-    const removed = await pruneUniverseSnapshots(['pu/old', 'pu/fresh', 'pu/missing'], 120);
+    const removed = await pruneUniverseSnapshots(120);
 
     expect(removed).toBe(1);
-    const stats = await getDbStats();
-    // old 只剩 10 天前那条；candidate 因不在追踪池名单中，200 天前的快照保留
-    expect(stats.snapshots).toBeGreaterThanOrEqual(3);
+    // old 只剩 10 天前那条；candidate 不在成员表中，200 天前的快照保留
+    expect(await getSnapshotAt('pu/old', oldDate)).toBeNull();
+    expect(await getSnapshotAt('pu/old', utcOffset(-10))).not.toBeNull();
+    expect(await getSnapshotAt('pu/fresh', utcOffset(-10))).not.toBeNull();
+    expect(await getSnapshotAt('pu/candidate', oldDate)).not.toBeNull();
+  });
+
+  it('pruneUniverseSnapshots 保留同日进入 ranks 的候选池快照', async () => {
+    const oldDate = utcOffset(-210);
+    await recordUniverseSnapshots(oldDate, [
+      { fullName: 'pu/ranked', stars: 10, forks: 1, issues: 1 },
+    ]);
+    await recordSnapshots(oldDate, 'daily', [
+      { fullName: 'pu/ranked', stars: 10, forks: 1, issues: 1, rank: 1 },
+    ]);
+    await recordUniverseMembers(oldDate, ['pu/ranked']);
+
+    await pruneUniverseSnapshots(120);
+
+    // 同日有 ranks 名次的快照是历史榜单基础数据，不能被追踪池保留策略误删
+    expect(await getSnapshotAt('pu/ranked', oldDate)).not.toBeNull();
+    expect(await getRankAt('pu/ranked', 'daily', oldDate)).toBe(1);
+  });
+
+  it('recordUniverseMembers 同日重复写入幂等，并支持历史成员清理', async () => {
+    await recordUniverseMembers('2033-05-01', ['um/a', 'um/b', 'um/a']);
+    await recordUniverseMembers('2033-05-02', ['um/a']);
+
+    // 通过清理验证：两成员均存在且无重复主键错误
+    await expect(recordUniverseMembers('2033-05-03', ['um/a'])).resolves.toBeUndefined();
+  });
+
+  it('recordUniverseMembers 重复出现时更新 last_seen_date，并忽略空名单与空名', async () => {
+    await recordUniverseMembers('2034-01-01', ['um/seen', 'um/seen', '']);
+    await recordUniverseMembers('2034-01-05', ['um/seen']);
+    await expect(recordUniverseMembers('2034-01-06', [])).resolves.toBeUndefined();
+
+    const row = await sqlite.first<{ last_seen_date: string }>(
+      'SELECT last_seen_date FROM universe_members WHERE full_name = ?',
+      ['um/seen'],
+    );
+    expect(row?.last_seen_date).toBe('2034-01-05');
+    // 空名被过滤，不能写入成员表
+    expect(
+      await sqlite.first('SELECT 1 AS present FROM universe_members WHERE full_name = ?', ['']),
+    ).toBeNull();
+  });
+
+  it('pruneUniverseSnapshots 清理过期成员记录，同时保留最近出现的成员', async () => {
+    const oldDate = utcOffset(-200);
+    const recentDate = utcOffset(-10);
+    await recordUniverseSnapshots(oldDate, [
+      { fullName: 'pm/expired', stars: 1, forks: 0, issues: 0 },
+      { fullName: 'pm/active', stars: 1, forks: 0, issues: 0 },
+    ]);
+    await recordUniverseMembers(oldDate, ['pm/expired', 'pm/active']);
+    // active 最近再次出现：ON CONFLICT 必须刷新 last_seen_date，否则会被误删
+    await recordUniverseMembers(recentDate, ['pm/active']);
+
+    await pruneUniverseSnapshots(120);
+
+    // 两个成员的过期快照都按历史成员清理
+    expect(await getSnapshotAt('pm/expired', oldDate)).toBeNull();
+    expect(await getSnapshotAt('pm/active', oldDate)).toBeNull();
+    // expired 的 last_seen_date 早于 cutoff 被移除；active 保留最近出现日期
+    expect(
+      await sqlite.first('SELECT 1 AS present FROM universe_members WHERE full_name = ?', [
+        'pm/expired',
+      ]),
+    ).toBeNull();
+    const active = await sqlite.first<{ last_seen_date: string }>(
+      'SELECT last_seen_date FROM universe_members WHERE full_name = ?',
+      ['pm/active'],
+    );
+    expect(active?.last_seen_date).toBe(recentDate);
+  });
+
+  it('pruneUniverseSnapshots 的 ranks 保护只针对同一天，其他日期名次不阻止清理', async () => {
+    const oldDate = utcOffset(-220);
+    const otherDate = utcOffset(-219);
+    await recordUniverseSnapshots(oldDate, [
+      { fullName: 'pr/other-day', stars: 1, forks: 0, issues: 0 },
+    ]);
+    await recordSnapshots(otherDate, 'daily', [
+      { fullName: 'pr/other-day', stars: 1, forks: 0, issues: 0, rank: 1 },
+    ]);
+    await recordUniverseMembers(oldDate, ['pr/other-day']);
+
+    await pruneUniverseSnapshots(120);
+
+    expect(await getSnapshotAt('pr/other-day', oldDate)).toBeNull();
+    expect(await getRankAt('pr/other-day', 'daily', otherDate)).toBe(1);
   });
 });
 
@@ -522,5 +722,30 @@ describe('追踪池刷新标记', () => {
 
     await markUniverseRefreshed('2031-06-02');
     expect(await getUniverseRefreshedAt()).toBe('2031-06-02');
+  });
+
+  it('markUniverseRefreshed 会保存摘要，供同日去重原样返回（P2-8）', async () => {
+    const summary = { ok: true, requested: 10, fetched: 300, pages: 3, deltaRanks: 42 };
+    await markUniverseRefreshed('2031-06-03', summary);
+
+    const record = await getUniverseRefreshRecord();
+    expect(record?.date).toBe('2031-06-03');
+    expect(record?.result).toEqual(summary);
+  });
+
+  it('兼容旧标记（只有 date 没有 result）与损坏摘要', async () => {
+    await writeHttpCache('universe:refresh:v1', { date: '2031-06-04' }, 60_000);
+    const legacy = await getUniverseRefreshRecord();
+    expect(legacy?.date).toBe('2031-06-04');
+    expect(legacy?.result).toBeUndefined();
+
+    await writeHttpCache(
+      'universe:refresh:v1',
+      { date: '2031-06-05', result: { ok: true, requested: 'oops' } },
+      60_000,
+    );
+    const corrupted = await getUniverseRefreshRecord();
+    expect(corrupted?.date).toBe('2031-06-05');
+    expect(corrupted?.result).toBeUndefined();
   });
 });

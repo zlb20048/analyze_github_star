@@ -1,4 +1,5 @@
 import { withCache } from '../cache';
+import { InvalidRepoFullNameError, encodeRepoFullNamePath } from '../repo-name';
 import type { CachedResult, RepoRecord } from '../types';
 import { ghJson, ghJsonOrNull } from './client';
 
@@ -75,9 +76,13 @@ export class RepoNotFoundError extends Error {
  * 其他失败按 withCache 的既有策略降级到旧数据或向上抛出。
  */
 export async function fetchRepoDetail(fullName: string): Promise<CachedResult<RepoRecord>> {
+  // 进入缓存与上游前先校验并逐段编码（P2-2）：非法全名（含 . / .. 段、超长）
+  // 不得落入缓存 key 或上游 URL，直接抛专用错误由调用方处理。
+  const encodedPath = encodeRepoFullNamePath(fullName);
+  if (!encodedPath) throw new InvalidRepoFullNameError(fullName);
   const key = `repo:${fullName.toLowerCase()}:v1`;
   return withCache<RepoRecord>(key, DETAIL_TTL_MS, async () => {
-    const data = await ghJsonOrNull<SearchItem>(`${REPO_URL}/${fullName}`);
+    const data = await ghJsonOrNull<SearchItem>(`${REPO_URL}/${encodedPath}`);
     if (!data) throw new RepoNotFoundError(fullName);
     return mapSearchItem(data);
   });

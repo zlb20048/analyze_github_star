@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { EXPOSE_ERROR_DETAIL_ENV } from '@/lib/api-errors';
 import { HistoricalAllWindowUnsupportedError, InvalidQueryError } from '@/lib/rankings/service';
-import { resetRateLimitState } from '@/lib/rate-limit';
+import { enforceRateLimit, resetRateLimitState } from '@/lib/rate-limit';
 import { GET } from './route';
+
+/** process.env.NODE_ENV 在类型上是只读的，测试里通过可变视图临时切换环境 */
+const mutableEnv = process.env as Record<string, string | undefined>;
 
 /**
  * GET /api/rankings 路由级单测（P1-6）。
@@ -97,6 +101,12 @@ describe('GET /api/rankings 限流与筛选校验（P1-6）', () => {
     expect(serviceMocks.getDashboardData).toHaveBeenCalledTimes(callsBeforeBlocked);
     expect(fakeCache.stats.matchCalls).toBe(matchCalls);
     expect(fakeCache.stats.putCalls).toBe(putCalls);
+
+    // 路由使用独立的 rankings 桶：耗尽后同 IP 的 repos/default 桶仍可用
+    const scopeHeaders = new Headers({ 'cf-connecting-ip': '203.0.113.10' });
+    expect(enforceRateLimit(scopeHeaders, 'repos')).toBeNull();
+    expect(enforceRateLimit(scopeHeaders, 'default')).toBeNull();
+    expect(enforceRateLimit(scopeHeaders, 'rankings')?.status).toBe(429);
   });
 
   it('筛选参数超过 64 字符时返回 400，且不调用业务 service、不写边缘缓存', async () => {
@@ -186,5 +196,51 @@ describe('GET /api/rankings 历史 all 窗口（P1-4）', () => {
     expect(serviceMocks.getHistoricalDashboardData).not.toHaveBeenCalled();
     const body = (await response.json()) as { window?: string };
     expect(body.window).toBe('all');
+  });
+});
+
+
+describe('GET /api/rankings 内部错误脱敏（P2-1）', () => {
+  const originalExpose = process.env[EXPOSE_ERROR_DETAIL_ENV];
+  const originalNodeEnv = process.env.NODE_ENV;
+
+  afterEach(() => {
+    if (originalExpose === undefined) delete process.env[EXPOSE_ERROR_DETAIL_ENV];
+    else process.env[EXPOSE_ERROR_DETAIL_ENV] = originalExpose;
+    mutableEnv.NODE_ENV = originalNodeEnv;
+    vi.restoreAllMocks();
+  });
+
+  it('生产环境返回 500 通用错误与 requestId，不回显 detail，且不写入边缘缓存', async () => {
+    mutableEnv.NODE_ENV = 'production';
+    serviceMocks.getDashboardData.mockRejectedValueOnce(new Error('D1_ERROR: secret ranking query'));
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const response = await GET(makeRequest('?window=weekly'));
+    const body = (await response.json()) as Record<string, unknown>;
+
+    expect(response.status).toBe(500);
+    expect(body.error).toBe('生成榜单失败');
+    expect(typeof body.requestId).toBe('string');
+    expect(body.detail).toBeUndefined();
+    expect(JSON.stringify(body)).not.toContain('secret ranking query');
+    expect(fakeCache.store.size).toBe(0);
+    expect(fakeCache.stats.putCalls).toBe(0);
+    const message = String(log.mock.calls[0][0]);
+    expect(message).toContain('api/rankings');
+    expect(message).toContain(`requestId=${body.requestId as string}`);
+  });
+
+  it('显式开发开关 EXPOSE_ERROR_DETAIL=1 且非生产时回显 detail', async () => {
+    mutableEnv.NODE_ENV = 'test';
+    process.env[EXPOSE_ERROR_DETAIL_ENV] = '1';
+    serviceMocks.getDashboardData.mockRejectedValueOnce(new Error('本地调试细节'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const response = await GET(makeRequest('?window=weekly'));
+    const body = (await response.json()) as { detail?: string };
+
+    expect(response.status).toBe(500);
+    expect(body.detail).toBe('本地调试细节');
   });
 });

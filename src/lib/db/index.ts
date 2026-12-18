@@ -9,7 +9,7 @@ import {
 /**
  * 数据访问层。
  *
- * 五条表（repos / snapshots / ranks / http_cache / delta_ranks）的 SQL 与本地 SQLite 版本完全一致，
+ * 六条表（repos / snapshots / ranks / http_cache / delta_ranks / universe_members）的 SQL 与本地 SQLite 版本完全一致，
  * 具体跑在 D1 还是 SQLite 上由驱动决定（见 ./driver.ts），因此这里只写方言无关的语句。
  *
  * 与改造前的重要差异：
@@ -35,7 +35,8 @@ export interface UpsertReposOptions {
  * - 全量来自 Search，元数据完整，直接覆盖；
  * - 半量来自 Trending，只更新页面能确定的字段：
  *   createdAt/pushedAt/license 为 NULL 时保留旧值；topics 为 '[]' 时保留旧值；
- *   issues 为 0 时保留旧值（那只是占位）。
+ *   issues 为 0 时保留旧值（那只是占位）；description/language 为空串或 NULL
+ *   时同样保留旧值（P2-4：Trending 页面偶尔缺描述/语言，不能擦掉 Search 的真实值）。
  */
 function buildConflictClause(partial: boolean): string {
   if (!partial) {
@@ -56,8 +57,8 @@ function buildConflictClause(partial: boolean): string {
   return `
       owner = excluded.owner,
       name = excluded.name,
-      description = excluded.description,
-      language = excluded.language,
+      description = COALESCE(NULLIF(excluded.description, ''), repos.description),
+      language = COALESCE(NULLIF(excluded.language, ''), repos.language),
       stars = excluded.stars,
       forks = excluded.forks,
       issues = CASE WHEN excluded.issues > 0 THEN excluded.issues ELSE repos.issues END,
@@ -76,7 +77,8 @@ function buildConflictClause(partial: boolean): string {
  *   - createdAt/pushedAt/license 为 null 时保留旧值（Trending 永远拿不到这些字段）；
  *   - topics 为 `[]` 时保留旧值（Trending 不解析 topic）；
  *   - issues 为 0 时保留旧值（Trending 不展示 issue 数，0 只是占位）；
- *   - stars/forks/language/description 在快照时总能从页面确定，照常覆盖。
+ *   - description/language 为 null 或空串时保留旧值（页面缺失不擦除真实元数据）；
+ *   - stars/forks 在快照时总能从页面确定，照常覆盖。
  */
 export async function upsertRepos(repos: RepoRecord[], options: UpsertReposOptions = {}): Promise<void> {
   if (repos.length === 0) return;
@@ -594,6 +596,14 @@ export interface DeltaRankRow {
  * 先删后写而不是逐行 upsert：同一窗口的榜单可能整体缩短（例如部分仓库跌出前 200），
  * 只做 upsert 会留下上一轮的多余行，导致榜单越算越长。删除与插入放进同一个
  * runBatched 语句序列，单块内部由驱动的事务保证原子，重跑同一天可以安全覆盖。
+ *
+ * 原子性评估与失败窗口（P2-5）：
+ * - 最多 1 条 DELETE + 200 条 INSERT 超过单批 50 条上限，D1 的 batch 只在单批内原子，
+ *   跨批不是事务；改为临时表切换同样需要多条 DDL/DML 且无法提供真正原子切换，
+ *   因此保留分块执行；
+ * - 已知失败窗口：若中途某批失败，DELETE 与前面批次已生效，该 `(date, window)` 会
+ *   暂时缺失或只含部分新行；上层（refreshUniverse）在**任一窗口**失败时都不写刷新
+ *   标记（含部分窗口失败），同日后续触发重新抓取并再次先删后写即可完整收敛。
  */
 export async function replaceDeltaRanks(
   date: string,
@@ -614,7 +624,16 @@ export async function replaceDeltaRanks(
       params: [date, window, row.fullName, row.delta, row.stars],
     });
   }
-  await runBatched(database, statements);
+  try {
+    await runBatched(database, statements);
+  } catch (error) {
+    // 记录足够定位的参数后原样抛出：调用方需要知道本窗口失败以便决定是否写刷新标记
+    console.error(
+      `[db] 写入预计算增量榜失败（date=${date}, window=${window}, rows=${rows.length}）：`,
+      error,
+    );
+    throw error;
+  }
 }
 
 /**
@@ -732,39 +751,56 @@ export async function pruneDeltaRanks(retentionDays: number): Promise<number> {
 }
 
 /**
- * 删除追踪池仓库保留期之外的快照。
+ * 记录追踪池历史成员及其最近出现日期（P2-6）。
  *
- * 只接受调用方传入的追踪池全名，绝不按「全表早于 N 天」直接删：
- * 候选池（Trending/Search）仓库的快照是历史榜单与增量计算的基础，
- * 不能被追踪池自己的保留策略误伤。
+ * 为什么需要成员表：此前清理只传入当日抓取名单，掉出追踪池的仓库其旧快照
+ * 永远不会被清理，`snapshots` 会随时间无限膨胀。把成员历史落表后，清理可以
+ * 覆盖所有曾在追踪池出现过的仓库，同时用「同日是否存在 ranks 名次」保护候选池快照。
  */
-export async function pruneUniverseSnapshots(
-  fullNames: string[],
-  retentionDays: number,
-): Promise<number> {
+export async function recordUniverseMembers(date: string, fullNames: string[]): Promise<void> {
   const unique = Array.from(new Set(fullNames.filter((name) => name.length > 0)));
-  if (unique.length === 0) return 0;
+  if (unique.length === 0) return;
 
+  const database = await ensureSchema();
+  const sql = `
+    INSERT INTO universe_members (full_name, last_seen_date)
+    VALUES (?, ?)
+    ON CONFLICT(full_name) DO UPDATE SET last_seen_date = excluded.last_seen_date
+  `;
+  await runBatched(
+    database,
+    unique.map((fullName) => ({ sql, params: [fullName, date] })),
+  );
+}
+
+/**
+ * 删除追踪池历史成员保留期之外的快照（P2-6）。
+ *
+ * 清理范围来自 `universe_members`（历史成员），不再只覆盖当日抓取名单；
+ * 同时排除存在同日 `ranks` 名次的快照行：那说明该仓库当天也进了候选池榜单，
+ * 属于历史榜单与增量计算的基础数据，不能被追踪池保留策略误伤。
+ *
+ * 清理后顺带删除 `last_seen_date` 已超过保留期的成员记录，避免成员表无限增长。
+ */
+export async function pruneUniverseSnapshots(retentionDays: number): Promise<number> {
   const database = await ensureSchema();
   const days = Number.isFinite(retentionDays) ? Math.max(0, Math.trunc(retentionDays)) : 0;
   const cutoff = shiftDate(new Date().toISOString().slice(0, 10), -days);
-  let removed = 0;
+  const where = `date < ?
+    AND full_name IN (SELECT full_name FROM universe_members)
+    AND NOT EXISTS (
+      SELECT 1 FROM ranks r
+      WHERE r.full_name = snapshots.full_name AND r.date = snapshots.date
+    )`;
 
-  for (const chunk of chunkValues(unique)) {
-    const placeholders = chunk.map(() => '?').join(', ');
-    const row = await database.first<{ count: number }>(
-      `SELECT COUNT(*) AS count FROM snapshots
-       WHERE date < ? AND full_name IN (${placeholders})`,
-      [cutoff, ...chunk],
-    );
-    removed += row?.count ?? 0;
-    await database.run(
-      `DELETE FROM snapshots WHERE date < ? AND full_name IN (${placeholders})`,
-      [cutoff, ...chunk],
-    );
-  }
-
-  return removed;
+  const row = await database.first<{ count: number }>(
+    `SELECT COUNT(*) AS count FROM snapshots WHERE ${where}`,
+    [cutoff],
+  );
+  await database.run(`DELETE FROM snapshots WHERE ${where}`, [cutoff]);
+  // 成员的所有快照都早于 cutoff 时已在上一步删除，可安全移除过期成员记录
+  await database.run('DELETE FROM universe_members WHERE last_seen_date < ?', [cutoff]);
+  return row?.count ?? 0;
 }
 
 /**
@@ -781,17 +817,69 @@ const UNIVERSE_REFRESH_CACHE_KEY = 'universe:refresh:v1';
  */
 const UNIVERSE_REFRESH_TTL_MS = 100 * 365 * 24 * 60 * 60 * 1000;
 
-/** 读取最近一次成功刷新追踪池的 UTC 日期；从未刷新过时为 null */
-export async function getUniverseRefreshedAt(): Promise<string | null> {
-  const cached = await readHttpCache(UNIVERSE_REFRESH_CACHE_KEY);
-  if (!cached) return null;
-  const payload = cached.payload as { date?: unknown } | null;
-  return typeof payload?.date === 'string' ? payload.date : null;
+/** 追踪池刷新结果的持久化摘要（P2-8：同日去重时原样返回） */
+export interface UniverseRefreshSummary {
+  ok: boolean;
+  requested: number;
+  fetched: number;
+  pages: number;
+  deltaRanks: number;
 }
 
-/** 记录追踪池已成功刷新的 UTC 日期（同日重复调用幂等覆盖） */
-export async function markUniverseRefreshed(date: string): Promise<void> {
-  await writeHttpCache(UNIVERSE_REFRESH_CACHE_KEY, { date }, UNIVERSE_REFRESH_TTL_MS);
+/** 刷新标记内容；旧版本只保存 date，result 为可选以兼容历史数据 */
+export interface UniverseRefreshRecord {
+  date: string;
+  result?: UniverseRefreshSummary;
+}
+
+/** 把 unknown 负载安全地收窄为刷新摘要；字段缺失或类型不对时返回 undefined */
+function parseUniverseRefreshSummary(value: unknown): UniverseRefreshSummary | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const raw = value as Record<string, unknown>;
+  const numericFields = ['requested', 'fetched', 'pages', 'deltaRanks'] as const;
+  if (typeof raw.ok !== 'boolean') return undefined;
+  for (const field of numericFields) {
+    if (typeof raw[field] !== 'number' || !Number.isFinite(raw[field] as number)) return undefined;
+  }
+  return {
+    ok: raw.ok,
+    requested: raw.requested as number,
+    fetched: raw.fetched as number,
+    pages: raw.pages as number,
+    deltaRanks: raw.deltaRanks as number,
+  };
+}
+
+/**
+ * 读取最近一次成功刷新追踪池的记录（日期 + 上次摘要）。
+ * 从未刷新过或内容损坏时返回 null。
+ */
+export async function getUniverseRefreshRecord(): Promise<UniverseRefreshRecord | null> {
+  const cached = await readHttpCache(UNIVERSE_REFRESH_CACHE_KEY);
+  if (!cached) return null;
+  const payload = cached.payload as { date?: unknown; result?: unknown } | null;
+  if (typeof payload?.date !== 'string') return null;
+  return {
+    date: payload.date,
+    result: parseUniverseRefreshSummary(payload.result),
+  };
+}
+
+/** 读取最近一次成功刷新追踪池的 UTC 日期；从未刷新过时为 null */
+export async function getUniverseRefreshedAt(): Promise<string | null> {
+  return (await getUniverseRefreshRecord())?.date ?? null;
+}
+
+/**
+ * 记录追踪池已成功刷新的 UTC 日期与摘要（同日重复调用幂等覆盖）。
+ * 保留只传 date 的调用方式，保持旧测试与旧调用方兼容。
+ */
+export async function markUniverseRefreshed(
+  date: string,
+  result?: UniverseRefreshSummary,
+): Promise<void> {
+  const payload = result ? { date, result } : { date };
+  await writeHttpCache(UNIVERSE_REFRESH_CACHE_KEY, payload, UNIVERSE_REFRESH_TTL_MS);
 }
 
 /** 健康检查所需的预计算增量榜统计 */

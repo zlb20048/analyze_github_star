@@ -3,6 +3,7 @@
 import type { LanguageStat, OwnerStat, TopicStat } from '@/lib/types';
 import { formatInt } from '@/lib/utils';
 import { formatDelta } from '@/components/charts/transforms';
+import { deltaToneClass } from './delta-tone';
 import { ChevronRightIcon, FilterIcon } from '@/components/ui/icons';
 
 /** 聚合榜的单行数据（语言/主题/组织共用） */
@@ -104,7 +105,9 @@ export function AggregateTable({
                 <td className="px-3 py-3.5 text-right font-mono text-sm tabular-nums text-muted">
                   {formatInt(row.count)}
                 </td>
-                <td className="px-3 py-3.5 font-mono text-sm tabular-nums text-success">
+                <td
+                  className={`px-3 py-3.5 font-mono text-sm tabular-nums ${deltaToneClass(row.delta)}`}
+                >
                   {formatDelta(row.delta)}
                 </td>
                 <td className="px-3 py-3.5 text-right font-mono text-sm tabular-nums text-ink">
@@ -133,7 +136,9 @@ export function AggregateTable({
                 <p className="truncate text-[15px] font-medium text-ink">{row.label}</p>
                 <p className="mt-1 text-[13px] text-muted">
                   {formatInt(row.count)} 个仓库 · 增量{' '}
-                  <span className="font-mono text-success">{formatDelta(row.delta)}</span>
+                  <span className={`font-mono ${deltaToneClass(row.delta)}`}>
+                    {formatDelta(row.delta)}
+                  </span>
                   {row.stars !== undefined ? ` · ${formatInt(row.stars)} star` : ''}
                 </p>
               </div>

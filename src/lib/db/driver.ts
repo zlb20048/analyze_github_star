@@ -88,6 +88,11 @@ export const SCHEMA_SQL = `
     PRIMARY KEY (date, window, full_name)
   );
 
+  CREATE TABLE IF NOT EXISTS universe_members (
+    full_name      TEXT PRIMARY KEY,
+    last_seen_date TEXT NOT NULL
+  );
+
   CREATE INDEX IF NOT EXISTS idx_http_cache_expires ON http_cache(expires_at);
 
   CREATE INDEX IF NOT EXISTS idx_delta_ranks_date_window ON delta_ranks(date, window);

@@ -19,10 +19,12 @@ import {
 
 const dbMocks = vi.hoisted(() => ({
   computeUniverseDeltas: vi.fn(),
+  getUniverseRefreshRecord: vi.fn(),
   getUniverseRefreshedAt: vi.fn(),
   markUniverseRefreshed: vi.fn(),
   pruneDeltaRanks: vi.fn(),
   pruneUniverseSnapshots: vi.fn(),
+  recordUniverseMembers: vi.fn(),
   recordUniverseSnapshots: vi.fn(),
   replaceDeltaRanks: vi.fn(),
   upsertRepos: vi.fn(),
@@ -64,10 +66,13 @@ beforeEach(() => {
   vi.clearAllMocks();
   delete process.env.GITHUB_TOKEN;
   vi.spyOn(console, 'warn').mockImplementation(() => {});
+  vi.spyOn(console, 'error').mockImplementation(() => {});
 
+  dbMocks.getUniverseRefreshRecord.mockResolvedValue(null);
   dbMocks.getUniverseRefreshedAt.mockResolvedValue(null);
   dbMocks.upsertRepos.mockResolvedValue(undefined);
   dbMocks.recordUniverseSnapshots.mockResolvedValue(undefined);
+  dbMocks.recordUniverseMembers.mockResolvedValue(undefined);
   dbMocks.computeUniverseDeltas.mockResolvedValue([
     { fullName: 'top/a', delta: 10, stars: 10_000 },
   ]);
@@ -88,24 +93,35 @@ afterEach(() => {
 });
 
 describe('refreshUniverse 同日去重', () => {
-  it('标记日期等于今天时直接返回成功摘要，不再抓取', async () => {
-    dbMocks.getUniverseRefreshedAt.mockResolvedValue(today());
+  it('标记日期等于今天且有上次摘要时原样返回摘要，并标记 deduped', async () => {
+    const saved = { ok: true, requested: UNIVERSE_PAGES, fetched: 300, pages: 3, deltaRanks: 42 };
+    dbMocks.getUniverseRefreshRecord.mockResolvedValue({ date: today(), result: saved });
 
     const result = await refreshUniverse();
 
     expect(searchMocks.fetchTopStarsRepos).not.toHaveBeenCalled();
     expect(dbMocks.upsertRepos).not.toHaveBeenCalled();
+    expect(result).toEqual({ ...saved, deduped: true });
+  });
+
+  it('旧标记只有日期没有摘要时返回明确的 deduped 零计数，而不是伪造成功摘要', async () => {
+    dbMocks.getUniverseRefreshRecord.mockResolvedValue({ date: today() });
+
+    const result = await refreshUniverse();
+
+    expect(searchMocks.fetchTopStarsRepos).not.toHaveBeenCalled();
     expect(result).toEqual({
       ok: true,
       requested: UNIVERSE_PAGES_NO_TOKEN,
       fetched: 0,
       pages: 0,
       deltaRanks: 0,
+      deduped: true,
     });
   });
 
   it('force=true 时跳过同日判断，允许人工补跑', async () => {
-    dbMocks.getUniverseRefreshedAt.mockResolvedValue(today());
+    dbMocks.getUniverseRefreshRecord.mockResolvedValue({ date: today() });
 
     const result = await refreshUniverse({ force: true });
 
@@ -115,7 +131,7 @@ describe('refreshUniverse 同日去重', () => {
   });
 
   it('读取标记失败时按「未刷新」处理，继续抓取而不是让当天永久跳过', async () => {
-    dbMocks.getUniverseRefreshedAt.mockRejectedValue(new Error('db down'));
+    dbMocks.getUniverseRefreshRecord.mockRejectedValue(new Error('db down'));
 
     const result = await refreshUniverse();
 
@@ -151,6 +167,7 @@ describe('refreshUniverse 成功路径', () => {
         expect.objectContaining({ fullName: 'top/a', stars: 10_000 }),
       ]),
     );
+    expect(dbMocks.recordUniverseMembers).toHaveBeenCalledWith(today(), ['top/a', 'top/b']);
     expect(dbMocks.computeUniverseDeltas).toHaveBeenCalledTimes(3);
     expect(dbMocks.computeUniverseDeltas).toHaveBeenCalledWith(today(), 'daily', 1, UNIVERSE_TOP_N);
     expect(dbMocks.computeUniverseDeltas).toHaveBeenCalledWith(today(), 'weekly', 7, UNIVERSE_TOP_N);
@@ -158,18 +175,19 @@ describe('refreshUniverse 成功路径', () => {
     expect(dbMocks.replaceDeltaRanks).toHaveBeenCalledTimes(3);
     expect(dbMocks.pruneDeltaRanks).toHaveBeenCalledWith(DELTA_RANKS_RETENTION_DAYS);
     expect(dbMocks.pruneUniverseSnapshots).toHaveBeenCalledWith(
-      ['top/a', 'top/b'],
       UNIVERSE_SNAPSHOT_RETENTION_DAYS,
     );
 
-    expect(result).toEqual({
+    const expectedSummary = {
       ok: true,
       requested: UNIVERSE_PAGES,
       fetched: 2,
       pages: 3,
       deltaRanks: 6,
-    });
-    expect(dbMocks.markUniverseRefreshed).toHaveBeenCalledWith(today());
+    };
+    expect(result).toEqual(expectedSummary);
+    // 标记同时保存摘要，供同日去重时原样返回（P2-8）
+    expect(dbMocks.markUniverseRefreshed).toHaveBeenCalledWith(today(), expectedSummary);
 
     // 标记必须发生在所有写入之后：否则中途失败当天不会再重试
     const markOrder = dbMocks.markUniverseRefreshed.mock.invocationCallOrder[0];
@@ -177,7 +195,7 @@ describe('refreshUniverse 成功路径', () => {
     expect(dbMocks.replaceDeltaRanks.mock.invocationCallOrder[0]).toBeLessThan(markOrder);
   });
 
-  it('单个窗口预计算失败只警告，其余窗口与整体仍成功', async () => {
+  it('单个窗口预计算失败仍继续其余窗口并保持 ok=true，但不写刷新标记（P2-5/P2-8 收口）', async () => {
     dbMocks.computeUniverseDeltas.mockImplementation(async (_date: string, window: string) => {
       if (window === 'weekly') throw new Error('cte failed');
       return [{ fullName: `top/${window}`, delta: 5, stars: 1 }];
@@ -187,9 +205,45 @@ describe('refreshUniverse 成功路径', () => {
 
     expect(result.ok).toBe(true);
     expect(result.deltaRanks).toBe(2);
+    expect(result.failedWindows).toEqual(['weekly']);
     expect(dbMocks.replaceDeltaRanks).toHaveBeenCalledTimes(2);
-    expect(dbMocks.markUniverseRefreshed).toHaveBeenCalled();
+    // 任一窗口失败都不写标记也不清理：让同日后续触发重新完整覆盖，避免残缺榜单被去重跳过
+    expect(dbMocks.markUniverseRefreshed).not.toHaveBeenCalled();
+    expect(dbMocks.pruneDeltaRanks).not.toHaveBeenCalled();
+    expect(dbMocks.pruneUniverseSnapshots).not.toHaveBeenCalled();
     expect(console.warn).toHaveBeenCalled();
+    expect(console.error).toHaveBeenCalled();
+  });
+
+  it('某窗口 replaceDeltaRanks 失败不写标记，同日重试后完整收敛并写入标记（P2-5/P2-8）', async () => {
+    let failWeekly = true;
+    dbMocks.replaceDeltaRanks.mockImplementation(async (_date: string, window: string) => {
+      if (window === 'weekly' && failWeekly) {
+        failWeekly = false;
+        throw new Error('batch exploded');
+      }
+    });
+
+    const first = await refreshUniverse();
+
+    expect(first.ok).toBe(true);
+    expect(first.failedWindows).toEqual(['weekly']);
+    expect(dbMocks.replaceDeltaRanks).toHaveBeenCalledTimes(3);
+    expect(dbMocks.markUniverseRefreshed).not.toHaveBeenCalled();
+
+    // 标记仍为空 → 同日再次触发会重新走完整流程，三个窗口全部覆盖成功后才写标记
+    const second = await refreshUniverse();
+
+    expect(second).toEqual({
+      ok: true,
+      requested: UNIVERSE_PAGES_NO_TOKEN,
+      fetched: 2,
+      pages: 3,
+      deltaRanks: 3,
+    });
+    expect(second.failedWindows).toBeUndefined();
+    expect(dbMocks.replaceDeltaRanks).toHaveBeenCalledTimes(6);
+    expect(dbMocks.markUniverseRefreshed).toHaveBeenCalledWith(today(), second);
   });
 
   it('清理失败只警告，不影响刷新结果与标记', async () => {
@@ -200,6 +254,26 @@ describe('refreshUniverse 成功路径', () => {
 
     expect(result.ok).toBe(true);
     expect(dbMocks.markUniverseRefreshed).toHaveBeenCalled();
+  });
+
+  it('三个窗口预计算全部失败时返回 ok=false、不写标记也不清理，允许同日重试（P2-8）', async () => {
+    dbMocks.computeUniverseDeltas.mockRejectedValue(new Error('cte failed'));
+
+    const result = await refreshUniverse();
+
+    expect(result).toEqual({
+      ok: false,
+      requested: UNIVERSE_PAGES_NO_TOKEN,
+      fetched: 2,
+      pages: 3,
+      deltaRanks: 0,
+      error: '所有窗口增量预计算失败',
+    });
+    expect(dbMocks.replaceDeltaRanks).not.toHaveBeenCalled();
+    expect(dbMocks.pruneDeltaRanks).not.toHaveBeenCalled();
+    expect(dbMocks.pruneUniverseSnapshots).not.toHaveBeenCalled();
+    expect(dbMocks.markUniverseRefreshed).not.toHaveBeenCalled();
+    expect(console.error).toHaveBeenCalled();
   });
 });
 
@@ -219,6 +293,18 @@ describe('refreshUniverse 失败降级', () => {
     });
     expect(dbMocks.upsertRepos).not.toHaveBeenCalled();
     expect(dbMocks.recordUniverseSnapshots).not.toHaveBeenCalled();
+    expect(dbMocks.computeUniverseDeltas).not.toHaveBeenCalled();
+    expect(dbMocks.markUniverseRefreshed).not.toHaveBeenCalled();
+  });
+
+  it('recordUniverseMembers 失败时返回 ok=false，不进入预计算也不写标记', async () => {
+    dbMocks.recordUniverseMembers.mockRejectedValueOnce(new Error('members write failed'));
+
+    const result = await refreshUniverse();
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toBe('members write failed');
+    expect(result.fetched).toBe(2);
     expect(dbMocks.computeUniverseDeltas).not.toHaveBeenCalled();
     expect(dbMocks.markUniverseRefreshed).not.toHaveBeenCalled();
   });

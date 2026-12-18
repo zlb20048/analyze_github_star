@@ -1,13 +1,13 @@
 import { NextResponse } from 'next/server';
+import { createInternalErrorResponse } from '@/lib/api-errors';
+import { enforceRateLimit } from '@/lib/rate-limit';
+import { isValidRepoFullName } from '@/lib/repo-name';
 import { getRepoDetail, InvalidQueryError } from '@/lib/rankings/service';
 
 /** 使用 Node 运行时：service 走 nodejs_compat（D1 绑定、node:async_hooks 等） */
 export const runtime = 'nodejs';
 /** 详情依赖实时/本地数据，禁用静态缓存 */
 export const dynamic = 'force-dynamic';
-
-/** GitHub 仓库名允许的字符（owner/name 两段） */
-const FULL_NAME_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 /**
  * 仓库详情接口的取舍：
@@ -23,7 +23,13 @@ const FULL_NAME_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 export async function GET(
   request: Request,
   context: { params: Promise<{ slug: string[] }> },
-): Promise<NextResponse> {
+): Promise<Response> {
+  // 详情接口可能按需回查 Search 上游，必须与榜单接口一样先做 IP 限流（P1 遗留观察）：
+  // 超限请求不读取数据库、不触上游，也不进入后续参数解析。
+  // 使用独立 scope 计数桶，与 /api/rankings 的额度互不影响。
+  const limited = enforceRateLimit(request.headers, 'repos');
+  if (limited) return limited;
+
   const { slug } = await context.params;
 
   if (!Array.isArray(slug) || slug.length !== 2 || slug.some((segment) => !segment)) {
@@ -34,7 +40,9 @@ export async function GET(
   }
 
   const fullName = `${slug[0]}/${slug[1]}`;
-  if (!FULL_NAME_PATTERN.test(fullName)) {
+  // 使用统一校验（P2-2）：owner 按用户名规则收紧，name 允许 `.` 开头等合法仓库名，
+  // 显式拒绝 `.` / `..` 点段与超长输入
+  if (!isValidRepoFullName(fullName)) {
     return NextResponse.json({ error: `非法仓库全名 "${fullName}"` }, { status: 400 });
   }
 
@@ -50,8 +58,10 @@ export async function GET(
     if (error instanceof InvalidQueryError) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
-    console.error('[api/repos] 读取仓库详情失败：', error);
-    const detail = error instanceof Error ? error.message : String(error);
-    return NextResponse.json({ error: '读取仓库详情失败', detail }, { status: 500 });
+    return createInternalErrorResponse({
+      tag: 'api/repos',
+      message: '读取仓库详情失败',
+      error,
+    });
   }
 }

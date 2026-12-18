@@ -57,12 +57,15 @@ function cloneWithMarker(response: Response, marker: 'HIT' | 'MISS'): Response {
  * @param ttlSeconds 边缘存活时间
  * @param handler 未命中时的回源逻辑
  * @param cache 可注入的缓存实现；默认取 `caches.default`，不存在则跳过缓存
+ * @param waitUntil 可注入的 `ctx.waitUntil` 包装器；缺省时等待 `cache.put` 完成，
+ *   避免 Workers 在响应返回后提前回收后台任务导致写入丢失（P2-3）
  */
 export async function withEdgeCache(
   request: Request,
   ttlSeconds: number,
   handler: () => Promise<Response>,
   cache: EdgeCache | null = defaultEdgeCache(),
+  waitUntil?: (task: Promise<unknown>) => void,
 ): Promise<Response> {
   if (!cache) return handler();
 
@@ -92,10 +95,17 @@ export async function withEdgeCache(
     headers,
   });
 
-  // 不 await：写缓存是后台动作，让它挡住响应没有意义（Workers 会在返回后继续执行到事件循环空）
-  void cache.put(request, cacheable.clone()).catch((error: unknown) => {
-    console.warn('[edge-cache] 写入缓存失败：', error);
+  // 写缓存失败只告警：缓存是加速手段，不能把正常的 200 响应变成失败（P2-3）。
+  // 有 waitUntil 时交给运行时托管后台任务；否则等待写入完成，避免响应返回后
+  // 后台 Promise 尚未落定就被回收而静默丢失缓存。
+  const putTask = cache.put(request, cacheable.clone()).catch((error: unknown) => {
+    console.warn(`[edge-cache] 写入缓存失败（url=${request.url}）：`, error);
   });
+  if (waitUntil) {
+    waitUntil(putTask);
+  } else {
+    await putTask;
+  }
 
   return cacheable;
 }

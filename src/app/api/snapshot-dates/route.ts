@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getRanksDates } from '@/lib/db';
+import { createInternalErrorResponse } from '@/lib/api-errors';
 
 /** 使用 Node 运行时：D1 绑定通过 nodejs_compat 获取 */
 export const runtime = 'nodejs';
@@ -18,11 +19,10 @@ export async function GET(): Promise<NextResponse> {
     const dates = await getRanksDates();
     return NextResponse.json({ dates });
   } catch (error) {
-    console.error('[api/snapshot-dates] 读取快照日期失败：', error);
-    const detail = error instanceof Error ? error.message : String(error);
-    return NextResponse.json(
-      { error: '读取快照日期失败', detail },
-      { status: 500 },
-    );
+    return createInternalErrorResponse({
+      tag: 'api/snapshot-dates',
+      message: '读取快照日期失败',
+      error,
+    });
   }
 }

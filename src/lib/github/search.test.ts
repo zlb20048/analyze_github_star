@@ -1,6 +1,12 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RepoRecord } from '../types';
-import { TopStarsFetchError, fetchTopStarsRepos } from './search';
+import { InvalidRepoFullNameError } from '../repo-name';
+import {
+  RepoNotFoundError,
+  TopStarsFetchError,
+  fetchRepoDetail,
+  fetchTopStarsRepos,
+} from './search';
 
 /**
  * 追踪池抓取（fetchTopStarsRepos）单测。
@@ -173,5 +179,61 @@ describe('fetchTopStarsRepos 失败降级', () => {
 
     expect(result.repos.map((repo) => repo.fullName)).toEqual(['top/dup', 'top/unique']);
     expect(new Set(result.repos.map((repo: RepoRecord) => repo.fullName)).size).toBe(2);
+  });
+});
+
+
+describe('fetchRepoDetail 路径校验与上游构造（P2-2）', () => {
+  it('合法全名按 owner/name 构造上游 URL，并复用 Search 条目映射', async () => {
+    clientMocks.ghJsonOrNull.mockResolvedValue(makeItem('detail'));
+
+    const result = await fetchRepoDetail('Owner/Repo.Name');
+
+    expect(cacheMocks.withCache).toHaveBeenCalledTimes(1);
+    expect(cacheMocks.withCache.mock.calls[0][0]).toBe('repo:owner/repo.name:v1');
+    expect(clientMocks.ghJsonOrNull).toHaveBeenCalledTimes(1);
+    expect(clientMocks.ghJsonOrNull).toHaveBeenCalledWith(
+      'https://api.github.com/repos/Owner/Repo.Name',
+    );
+    expect(result.value.fullName).toBe('top/detail');
+    expect(result.value.language).toBe('TypeScript');
+  });
+
+  it('点开头仓库名（如 github/.github）可正常构造上游 URL', async () => {
+    clientMocks.ghJsonOrNull.mockResolvedValue(makeItem('dotgithub'));
+
+    await fetchRepoDetail('github/.github');
+
+    expect(clientMocks.ghJsonOrNull).toHaveBeenCalledWith(
+      'https://api.github.com/repos/github/.github',
+    );
+  });
+
+  it('非法全名（点段/多段/超长/owner 规则/特殊字符）在触达缓存与上游前抛出专用错误', async () => {
+    const invalidNames = [
+      '../repo',
+      'owner/..',
+      'owner/.',
+      'a/b/c',
+      'owner/repo?foo=bar',
+      'owner/repo%2f',
+      '-owner/repo',
+      'owner_/repo',
+      `${'a'.repeat(40)}/repo`,
+      `owner/${'b'.repeat(101)}`,
+    ];
+    for (const fullName of invalidNames) {
+      await expect(fetchRepoDetail(fullName), fullName).rejects.toBeInstanceOf(
+        InvalidRepoFullNameError,
+      );
+    }
+    expect(cacheMocks.withCache).not.toHaveBeenCalled();
+    expect(clientMocks.ghJsonOrNull).not.toHaveBeenCalled();
+  });
+
+  it('上游返回 null（404）时抛出 RepoNotFoundError，便于调用方区分业务不存在', async () => {
+    clientMocks.ghJsonOrNull.mockResolvedValue(null);
+
+    await expect(fetchRepoDetail('owner/missing')).rejects.toBeInstanceOf(RepoNotFoundError);
   });
 });

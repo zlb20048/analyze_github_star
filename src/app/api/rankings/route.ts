@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { DEFAULT_EDGE_TTL_SECONDS, HISTORY_EDGE_TTL_SECONDS, withEdgeCache } from '@/lib/edge-cache';
 import { enforceRateLimit } from '@/lib/rate-limit';
+import { createInternalErrorResponse } from '@/lib/api-errors';
 import {
   HistoricalAllWindowUnsupportedError,
   MAX_FILTER_LENGTH,
@@ -72,7 +73,8 @@ function badRequest(message: string, validWindows: TimeWindow[] = TIME_WINDOWS):
 export async function GET(request: Request): Promise<Response> {
   // 限流必须在边缘缓存与业务逻辑之前：被拒绝的请求不应命中/写入边缘缓存，
   // 更不能读取 D1 或触发上游请求（P1-6a）。计数是 per-isolate 尽力而为，见 rate-limit.ts。
-  const limited = enforceRateLimit(request.headers);
+  // scope 按路由隔离计数桶，避免与 /api/repos 共享额度互相挤占。
+  const limited = enforceRateLimit(request.headers, 'rankings');
   if (limited) return limited;
 
   // 历史查询的缓存键天然包含 date 查询参数，无需额外拼接；
@@ -147,8 +149,11 @@ async function computeRankings(request: Request): Promise<NextResponse> {
     if (error instanceof InvalidQueryError) {
       return badRequest(error.message);
     }
-    console.error('[api/rankings] 生成榜单失败：', error);
-    const detail = error instanceof Error ? error.message : String(error);
-    return NextResponse.json({ error: '生成榜单失败', detail }, { status: 500 });
+    // 生产环境只回显通用错误与 requestId，原始异常写入服务端日志（P2-1）
+    return createInternalErrorResponse({
+      tag: 'api/rankings',
+      message: '生成榜单失败',
+      error,
+    });
   }
 }

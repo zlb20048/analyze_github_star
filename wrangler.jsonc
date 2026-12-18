@@ -15,8 +15,9 @@
     {
       "binding": "DB",
       "database_name": "github-pulse",
-      // 已在 Cloudflare 控制台创建的真实库 id（本地开发只用 miniflare 模拟库，不会访问它）；
-      // 换账号或另建库时，把新库的 Database ID 填到这里即可。
+      // 本仓库已绑定原维护者的专用 D1 库 id（不是占位符；本地开发只用 miniflare 模拟库，
+      // 不会访问它）。在新账号或新环境部署时，必须先创建自己的 D1，并把新库的
+      // Database ID 填到这里；是否改为占位符由 owner 最终定夺。
       "database_id": "ea2765b9-9280-42f8-a6f3-2d5da753d418"
     }
   ],

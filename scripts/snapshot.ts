@@ -19,6 +19,7 @@
  *   PULSE_URL=http://localhost:4000 npm run snapshot  # 也可以走环境变量
  */
 
+import { pathToFileURL } from 'node:url';
 import type { TimeWindow } from '../src/lib/types';
 import { isTimeWindow } from '../src/lib/utils';
 
@@ -29,7 +30,7 @@ const DEFAULT_WINDOWS: TimeWindow[] = ['daily', 'weekly', 'monthly'];
 const DEFAULT_BASE_URL = 'http://localhost:3000';
 
 /** 单个窗口的请求超时：抓取两路上游 + 写库，给足 90 秒 */
-const REQUEST_TIMEOUT_MS = 90_000;
+export const REQUEST_TIMEOUT_MS = 90_000;
 
 /** 取 `--flag=value` 形式的参数值 */
 function readFlag(argv: string[], flag: string): string | undefined {
@@ -39,12 +40,12 @@ function readFlag(argv: string[], flag: string): string | undefined {
 }
 
 /** 判断是否存在某个无值开关（例如 `--universe`）；支持 `--flag` 与 `--flag=...` 两种写法 */
-function hasFlag(argv: string[], flag: string): boolean {
+export function hasFlag(argv: string[], flag: string): boolean {
   return argv.some((item) => item === flag || item.startsWith(`${flag}=`));
 }
 
 /** 解析 `--window=` 参数，非法值直接报错，避免「静默抓了空数据」 */
-function parseWindows(argv: string[]): TimeWindow[] {
+export function parseWindows(argv: string[]): TimeWindow[] {
   const raw = readFlag(argv, '--window');
   if (!raw) return DEFAULT_WINDOWS;
 
@@ -61,13 +62,13 @@ function parseWindows(argv: string[]): TimeWindow[] {
 }
 
 /** 解析目标站点地址，去掉尾部斜杠避免拼出 `//api/snapshot` */
-function parseBaseUrl(argv: string[]): string {
+export function parseBaseUrl(argv: string[]): string {
   const raw = readFlag(argv, '--url') ?? process.env.PULSE_URL ?? DEFAULT_BASE_URL;
   return raw.replace(/\/+$/, '');
 }
 
 /** `/api/snapshot` 成功响应的最小形状（其余字段仅用于日志） */
-interface SnapshotResponse {
+export interface SnapshotResponse {
   ok?: boolean;
   window?: TimeWindow;
   date?: string;
@@ -80,6 +81,13 @@ interface SnapshotResponse {
   detail?: string;
 }
 
+/** shootSnapshot 的可注入依赖（测试用，避免真实网络与长超时） */
+export interface ShootSnapshotOptions {
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  env?: Record<string, string | undefined>;
+}
+
 /**
  * 请求一个窗口的快照。
  *
@@ -89,24 +97,53 @@ interface SnapshotResponse {
  *
  * @param universe 是否透传 `universe=1`；追踪池失败只在响应里体现为 universe.ok=false，
  *   不会让整个快照请求失败（服务端已降级），因此这里无需特殊处理。
+ * @param options 可注入 fetch/超时/环境变量，便于单测确定性覆盖超时与鉴权头
  */
-async function shootSnapshot(
+export async function shootSnapshot(
   baseUrl: string,
   window: TimeWindow,
   universe: boolean,
+  options: ShootSnapshotOptions = {},
 ): Promise<SnapshotResponse> {
+  const env = options.env ?? process.env;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
   // 与 worker.ts 保持一致：配置了 SNAPSHOT_TOKEN 才附加鉴权头，
   // 未配置时脚本行为与旧版本完全相同（服务端有开发环境放行路径）。
   const headers: Record<string, string> = { 'content-type': 'application/json' };
-  if (process.env.SNAPSHOT_TOKEN) {
-    headers.authorization = `Bearer ${process.env.SNAPSHOT_TOKEN}`;
+  if (env.SNAPSHOT_TOKEN) {
+    headers.authorization = `Bearer ${env.SNAPSHOT_TOKEN}`;
   }
   const query = `window=${window}${universe ? '&universe=1' : ''}`;
-  const response = await fetch(`${baseUrl}/api/snapshot?${query}`, {
-    method: 'POST',
-    headers,
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
+  let response: Response;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    // 同时传 AbortSignal 与独立计时竞速：前者通知底层取消请求，后者保证即使
+    // 注入/运行时的 fetch 实现不响应 signal（或代理层忽略 abort）也不会永久挂住脚本。
+    const requestPromise = fetchImpl(`${baseUrl}/api/snapshot?${query}`, {
+      method: 'POST',
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const timeoutError = new Error(`窗口 ${window} 请求超时（超过 ${timeoutMs}ms）`);
+        timeoutError.name = 'TimeoutError';
+        reject(timeoutError);
+      }, timeoutMs);
+    });
+    response = await Promise.race([requestPromise, timeoutPromise]);
+  } catch (error) {
+    // 超时（TimeoutError/AbortError）补上窗口与超时值，便于脚本日志直接定位
+    const name = error instanceof Error ? error.name : '';
+    if (name === 'TimeoutError' || name === 'AbortError') {
+      throw new Error(`窗口 ${window} 请求超时（超过 ${timeoutMs}ms）`);
+    }
+    throw error;
+  } finally {
+    // 成功或失败后都清理计时器，避免脚本/测试残留定时句柄
+    if (timer !== undefined) clearTimeout(timer);
+  }
 
   const text = await response.text();
   let body: SnapshotResponse = {};
@@ -160,11 +197,29 @@ async function main(): Promise<void> {
   }
 }
 
-// 成功与失败都显式设置退出码，便于 cron/CI 判断结果；
-// 用 process.exitCode 而不是直接 exit(0)，保留上面 catch 中设置的失败码。
-main()
-  .then(() => process.exit(process.exitCode ?? 0))
-  .catch((error) => {
-    console.error('[snapshot] 执行失败：', error);
-    process.exit(1);
-  });
+/**
+ * 仅当脚本作为 CLI 主模块直接运行时才执行 main。
+ *
+ * 抽成显式判断是为了让单测可以 import 参数解析与 shootSnapshot 而不触发真实请求/退出进程；
+ * `import.meta.url` 与入口文件路径比较在 tsx 与 Node ESM 下均可靠。
+ */
+function isMainModule(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return import.meta.url === pathToFileURL(entry).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  // 成功与失败都显式设置退出码，便于 cron/CI 判断结果；
+  // 用 process.exitCode 而不是直接 exit(0)，保留上面 catch 中设置的失败码。
+  main()
+    .then(() => process.exit(process.exitCode ?? 0))
+    .catch((error) => {
+      console.error('[snapshot] 执行失败：', error);
+      process.exit(1);
+    });
+}

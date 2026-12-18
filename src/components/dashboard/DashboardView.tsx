@@ -19,6 +19,7 @@ import { RepoDrawer } from './RepoDrawer';
 import { EmptyState, ErrorState, SkeletonBoard } from './States';
 import { ToastStack, type ToastMessage } from './Toast';
 import { shouldShowRankDelta } from './rank-column';
+import { buildLanguageCatalogKey, buildLanguageCatalogSearch } from './language-catalog';
 import {
   isHistoricalAllUnsupportedError,
   isWindowSupportedForHistorical,
@@ -302,10 +303,39 @@ export function DashboardView() {
    * 用户无法直接切到别的语言。因此这里单独维护一份未按 language 收窄的候选集。
    */
   const [languageCatalog, setLanguageCatalog] = useState<string[]>([]);
-  /** 按窗口缓存候选目录：语言聚合只与时间窗口有关，窗口没变就不重复请求 */
-  const languageCatalogCache = useRef<Map<TimeWindow, string[]>>(new Map());
-  /** 正在请求中的窗口：防止快速切换窗口时同一窗口并发拉取候选集（请求风暴） */
-  const languageCatalogPending = useRef<Set<TimeWindow>>(new Set());
+  /**
+   * 按上下文缓存候选目录（P2-12）：key 至少包含 window 与 date，并包含
+   * topic/keyword 筛选上下文，避免历史日期或筛选切换时复用另一上下文的语言列表。
+   */
+  const languageCatalogCache = useRef<Map<string, string[]>>(new Map());
+  /** 正在请求中的上下文 key：防止同一上下文并发拉取候选集（请求风暴） */
+  const languageCatalogPending = useRef<Set<string>>(new Set());
+  /** 当前渲染对应的语言目录上下文与 key（随 URL 状态同步） */
+  const languageCatalogContext = useMemo(
+    () => ({
+      window: timeWindow,
+      dimension,
+      date: date ?? null,
+      topic: filters.topic,
+      keyword: filters.keyword,
+    }),
+    [timeWindow, dimension, date, filters.topic, filters.keyword],
+  );
+  const languageCatalogKey = buildLanguageCatalogKey(languageCatalogContext);
+  /** 最新上下文 key；补拉请求返回时若用户已切换上下文则不再写入当前展示列表 */
+  const latestCatalogKeyRef = useRef(languageCatalogKey);
+  latestCatalogKeyRef.current = languageCatalogKey;
+
+  // 上下文切换时立即把展示目录切换到新 key 的缓存（无缓存则清空），
+  // 避免在新目录返回前继续展示另一日期/筛选上下文的旧目录（P2-12）
+  useEffect(() => {
+    setLanguageCatalog(languageCatalogCache.current.get(languageCatalogKey) ?? []);
+  }, [languageCatalogKey]);
+  /**
+   * 最近一次成功的主响应所属的语言目录上下文 key（仅无 language 筛选时记录）。
+   * 用来避免切换筛选后旧 data 仍停留在 state 时被误存到新上下文（P2-12）。
+   */
+  const responseCatalogKeyRef = useRef<string | null>(null);
 
   const queryKey = useMemo(
     () =>
@@ -322,6 +352,14 @@ export function DashboardView() {
 
   useEffect(() => {
     const controller = new AbortController();
+    // 记录本次请求对应的语言目录上下文：响应回来时只有上下文一致才缓存目录
+    const requestCatalogKey = buildLanguageCatalogKey({
+      window: timeWindow,
+      dimension,
+      date: date ?? null,
+      topic: filters.topic,
+      keyword: filters.keyword,
+    });
     // 首次加载展示整页骨架屏；后续切参数/手动刷新只在工具栏显示旋转态，
     // 不把已经渲染好的榜单/图表卸载掉，避免用户切个语言筛选就看到整屏闪烁。
     if (!data) setStatus('loading');
@@ -342,6 +380,9 @@ export function DashboardView() {
         return body as RankingsResponse;
       })
       .then((body) => {
+        if (controller.signal.aborted) return;
+        // 带 language 的响应 languages 已被收窄，不能作为语言候选目录缓存
+        responseCatalogKeyRef.current = filters.language ? null : requestCatalogKey;
         setData(body);
         setStatus('success');
         setErrorMessage(null);
@@ -386,36 +427,39 @@ export function DashboardView() {
   }, [queryKey, reloadToken]);
 
   // ---------------------------------------------------------------------
-  // 语言候选目录：保证选中一种语言后仍能切换到其他语言（P2-10）
+  // 语言候选目录：保证选中一种语言后仍能切换到其他语言（P2-10 / P2-12）
   // ---------------------------------------------------------------------
-  // 无 language 筛选时，主请求本身就是「未按语言收窄」的数据，顺手把目录缓存下来；
-  // 之后用户选中某种语言，下拉仍能使用这份完整候选集。
+  // 无 language 筛选时，主请求本身就是「未按语言收窄」的数据，顺手把目录缓存到
+  // 当前上下文 key。必须校验响应所属 key 与当前上下文一致，防止切换日期/筛选后
+  // 旧响应被错误写入新上下文。
   useEffect(() => {
     if (status !== 'success' || !data || filters.language) return;
+    if (responseCatalogKeyRef.current !== languageCatalogKey) return;
     // 上游不可用时 languages 为空，不能用空目录覆盖已有缓存
     if (isUpstreamUnavailable(data)) return;
     const list = extractLanguages(data.languages);
     if (list.length === 0) return;
-    languageCatalogCache.current.set(data.window, list);
-    // 刷新期间 data 可能仍属于上一个窗口；只有窗口一致时才更新当前展示的选项
-    if (data.window === timeWindow) setLanguageCatalog(list);
-  }, [status, data, filters.language, timeWindow]);
+    languageCatalogCache.current.set(languageCatalogKey, list);
+    setLanguageCatalog(list);
+  }, [status, data, filters.language, languageCatalogKey]);
 
   // 深链直接带 language（或刷新后仍带筛选）时，从未拿到过未筛选的响应，
-  // 需要补一次「不带 language」的轻量请求。缓存按窗口维度去重，
-  // 同一窗口的目录只请求一次；topic/keyword 故意不带，确保目录足够宽。
+  // 需要补一次「不带 language」的轻量请求。请求携带当前 window、历史 date 与
+  // topic/keyword 筛选上下文，缓存按同一上下文 key 去重，避免跨日期/筛选串用目录。
   useEffect(() => {
     if (!filters.language) return;
-    const cached = languageCatalogCache.current.get(timeWindow);
+    const cached = languageCatalogCache.current.get(languageCatalogKey);
     if (cached) {
       setLanguageCatalog(cached);
       return;
     }
-    if (languageCatalogPending.current.has(timeWindow)) return;
-    languageCatalogPending.current.add(timeWindow);
+    if (languageCatalogPending.current.has(languageCatalogKey)) return;
+    languageCatalogPending.current.add(languageCatalogKey);
 
+    const requestKey = languageCatalogKey;
     const controller = new AbortController();
-    fetch(`/api/rankings?window=${timeWindow}`, { signal: controller.signal })
+    const search = buildLanguageCatalogSearch(languageCatalogContext);
+    fetch(`/api/rankings?${search}`, { signal: controller.signal })
       .then(async (res) => {
         if (!res.ok) return null;
         return (await res.json()) as RankingsResponse;
@@ -424,22 +468,23 @@ export function DashboardView() {
         if (!body || isUpstreamUnavailable(body)) return;
         const list = extractLanguages(body.languages);
         if (list.length === 0) return;
-        languageCatalogCache.current.set(body.window, list);
-        setLanguageCatalog(list);
+        languageCatalogCache.current.set(requestKey, list);
+        // 只有当前仍处于同一上下文时才更新展示，避免慢响应覆盖新上下文
+        if (latestCatalogKeyRef.current === requestKey) setLanguageCatalog(list);
       })
       .catch(() => {
         // 拿不到候选集时下拉退化为「当前语言 + 全部语言」，不影响主流程
       })
       .finally(() => {
-        languageCatalogPending.current.delete(timeWindow);
+        languageCatalogPending.current.delete(requestKey);
       });
 
     return () => {
       controller.abort();
-      // 依赖变化（如切换窗口）时立刻释放占位，新的 effect 才能发起新窗口的请求
-      languageCatalogPending.current.delete(timeWindow);
+      // 依赖变化（如切换窗口/日期）时立刻释放占位，新上下文才能发起自己的请求
+      languageCatalogPending.current.delete(requestKey);
     };
-  }, [filters.language, timeWindow]);
+  }, [filters.language, languageCatalogKey, languageCatalogContext]);
 
   // ---------------------------------------------------------------------
   // 惰性快照：挂载后若今天还没写过快照，静默触发一次

@@ -44,10 +44,10 @@ describe('checkRateLimit / enforceRateLimit', () => {
     const headers = new Headers({ 'cf-connecting-ip': '203.0.113.9' });
 
     for (let i = 0; i < RATE_LIMIT_MAX_REQUESTS; i += 1) {
-      expect(enforceRateLimit(headers, now)).toBeNull();
+      expect(enforceRateLimit(headers, 'rankings', now)).toBeNull();
     }
 
-    const blocked = enforceRateLimit(headers, now);
+    const blocked = enforceRateLimit(headers, 'rankings', now);
     expect(blocked).not.toBeNull();
     expect(blocked!.status).toBe(429);
     const retryAfter = Number(blocked!.headers.get('retry-after'));
@@ -55,6 +55,39 @@ describe('checkRateLimit / enforceRateLimit', () => {
     expect(retryAfter).toBeGreaterThan(0);
     const body = (await blocked!.json()) as { error?: string };
     expect(body.error).toContain('请求过于频繁');
+  });
+
+  it('不同路由 scope 使用独立计数桶，互不挤占额度（P2 评审观察）', () => {
+    const now = 1_800_000_000_000;
+    const headers = new Headers({ 'cf-connecting-ip': '203.0.113.10' });
+
+    for (let i = 0; i < RATE_LIMIT_MAX_REQUESTS; i += 1) {
+      expect(enforceRateLimit(headers, 'rankings', now)).toBeNull();
+    }
+    expect(enforceRateLimit(headers, 'rankings', now)?.status).toBe(429);
+
+    // rankings 额度耗尽后，同一 IP 访问 repos 仍应放行
+    expect(enforceRateLimit(headers, 'repos', now)).toBeNull();
+    expect(enforceRateLimit(headers, 'repos', now)).toBeNull();
+  });
+
+  it('scope 归一化：缺省、空串与纯空白共享 default 桶，前后空白与显式名称同桶', () => {
+    const now = 1_800_000_000_000;
+    const headers = new Headers({ 'cf-connecting-ip': '203.0.113.11' });
+
+    for (let i = 0; i < RATE_LIMIT_MAX_REQUESTS; i += 1) {
+      expect(enforceRateLimit(headers, undefined, now)).toBeNull();
+    }
+    expect(enforceRateLimit(headers, undefined, now)?.status).toBe(429);
+    expect(enforceRateLimit(headers, '   ', now)?.status).toBe(429);
+    expect(enforceRateLimit(headers, 'default', now)?.status).toBe(429);
+
+    const other = new Headers({ 'cf-connecting-ip': '203.0.113.12' });
+    for (let i = 0; i < RATE_LIMIT_MAX_REQUESTS; i += 1) {
+      expect(enforceRateLimit(other, ' rankings ', now)).toBeNull();
+    }
+    expect(enforceRateLimit(other, 'rankings', now)?.status).toBe(429);
+    expect(enforceRateLimit(other, 'repos', now)).toBeNull();
   });
 
   it('计数窗口结束后重置计数', () => {

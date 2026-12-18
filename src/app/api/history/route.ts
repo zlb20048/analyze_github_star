@@ -1,5 +1,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
+import { createInternalErrorResponse } from '@/lib/api-errors';
+import { isValidRepoFullName } from '@/lib/repo-name';
 import { getRepoHistory } from '@/lib/rankings/service';
 
 /** 使用 Node 运行时：service 走 nodejs_compat（D1 绑定、node:async_hooks 等） */
@@ -9,10 +11,12 @@ export const dynamic = 'force-dynamic';
 
 /** 查询参数校验：fullName 必须是 owner/name，days 限制在 1~365 */
 const querySchema = z.object({
+  // 复用统一的仓库全名校验（P2-2）：owner 按用户名规则收紧，name 允许 `.` 开头等
+  // 合法仓库名，显式拒绝 `.` / `..` 点段与超长输入
   fullName: z
     .string()
     .trim()
-    .regex(/^[^/\s]+\/[^/\s]+$/, 'fullName 必须为 owner/name 形式'),
+    .refine(isValidRepoFullName, 'fullName 必须为合法的 owner/name 形式'),
   // 默认 30 天与前端趋势图的默认区间一致；上限 365 防止一次读出全部历史
   days: z.coerce.number().int().min(1).max(365).default(30),
 });
@@ -50,8 +54,10 @@ export async function GET(request: Request): Promise<NextResponse> {
     const points = await getRepoHistory(fullName, days);
     return NextResponse.json({ fullName, days, points });
   } catch (error) {
-    console.error('[api/history] 读取快照历史失败：', error);
-    const detail = error instanceof Error ? error.message : String(error);
-    return NextResponse.json({ error: '读取快照历史失败', detail }, { status: 500 });
+    return createInternalErrorResponse({
+      tag: 'api/history',
+      message: '读取快照历史失败',
+      error,
+    });
   }
 }

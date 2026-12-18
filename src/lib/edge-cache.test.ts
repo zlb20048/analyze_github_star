@@ -105,4 +105,77 @@ describe('withEdgeCache', () => {
     // 没有缓存层就不该改写 Cache-Control，保持原有响应
     expect(response.headers.get(EDGE_CACHE_HEADER)).toBeNull();
   });
+
+  it('未提供 waitUntil 时等待 cache.put 完成再返回，避免响应返回后后台写入丢失（P2-3）', async () => {
+    let putCompleted = false;
+    const cache: EdgeCache = {
+      match: async () => undefined,
+      put: async () => {
+        // 人为让出两个微任务：若 withEdgeCache 不 await put，返回时这里仍是 false
+        await Promise.resolve();
+        await Promise.resolve();
+        putCompleted = true;
+      },
+    };
+    const request = new Request('https://pulse.test/api/rankings?await=1');
+
+    const response = await withEdgeCache(request, 30, async () => okResponse(), cache);
+
+    expect(response.status).toBe(200);
+    expect(putCompleted).toBe(true);
+  });
+
+  it('注入 waitUntil 时把写入任务交给运行时托管，不阻塞响应返回', async () => {
+    let releasePut!: () => void;
+    const putGate = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    const cache: EdgeCache = {
+      match: async () => undefined,
+      put: async (_request, response) => {
+        await putGate;
+        // 确认交给 waitUntil 的 response 在延迟后仍可读，不会被提前消费
+        expect(await response.json()).toEqual({ value: 1 });
+      },
+    };
+    const waitUntil = vi.fn();
+    const request = new Request('https://pulse.test/api/rankings?waituntil=1');
+
+    const response = await withEdgeCache(
+      request,
+      30,
+      async () => okResponse({ value: 1 }),
+      cache,
+      waitUntil,
+    );
+
+    expect(response.status).toBe(200);
+    expect(waitUntil).toHaveBeenCalledTimes(1);
+    const task = waitUntil.mock.calls[0][0] as Promise<unknown>;
+    releasePut();
+    await expect(task).resolves.toBeUndefined();
+  });
+
+  it('cache.put 失败时记录带 URL 的警告日志，但仍返回正常 200 响应（P2-3）', async () => {
+    const cache: EdgeCache = {
+      match: async () => undefined,
+      put: async () => {
+        throw new Error('disk full');
+      },
+    };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const request = new Request('https://pulse.test/api/rankings?putfail=1');
+
+    try {
+      const response = await withEdgeCache(request, 30, async () => okResponse({ value: 'ok' }), cache);
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ value: 'ok' });
+      const message = warn.mock.calls.map(([arg]) => String(arg)).join('\n');
+      expect(message).toContain('[edge-cache] 写入缓存失败');
+      expect(message).toContain(request.url);
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });

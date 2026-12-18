@@ -736,6 +736,23 @@ describe('isSnapshotAuthorized 快照写入鉴权', () => {
       ':3000',
       '   ',
       'pulse.example.com:443.evil',
+      // 严格解析 Host（P1 遗留）：端口非法、IPv6 尾随垃圾、多段畸形都要拒绝
+      '[::1]evil',
+      '[::1evil',
+      '[::1]:',
+      '[::1]:0',
+      'localhost:evil',
+      'localhost:',
+      'localhost:3000evil',
+      'localhost:0',
+      'localhost:70000',
+      'localhost..evil',
+      '-localhost',
+      'localhost-',
+      'user@localhost',
+      'localhost/path',
+      'localhost?x',
+      '::1',
     ];
     for (const host of hosts) {
       expect(isSnapshotAuthorized(new Headers({ host }), { env })).toEqual({
@@ -745,10 +762,43 @@ describe('isSnapshotAuthorized 快照写入鉴权', () => {
     }
   });
 
-  it('非生产运行时未配置令牌时放行，不受非本地 Host 影响', () => {
+  it('显式非生产运行时未配置令牌时放行，不受非本地 Host 影响', () => {
+    for (const NODE_ENV of ['test', 'development']) {
+      expect(
+        isSnapshotAuthorized(new Headers({ host: 'example.com' }), {
+          env: { NODE_ENV },
+        }),
+      ).toEqual({ ok: true, reason: 'missing-config' });
+    }
+  });
+
+  it('NODE_ENV=production 或运行时标识全缺失时按生产处理（fail-closed）', () => {
     expect(
-      isSnapshotAuthorized(new Headers({ host: 'example.com' }), { env: {} }),
+      isSnapshotAuthorized(new Headers({ host: 'pulse.example.com' }), {
+        env: { NODE_ENV: 'production' },
+      }),
+    ).toEqual({ ok: false, reason: 'missing-config-production' });
+    // 两者都未设置时无法确认是开发环境，按生产处理；本地 Host 仍放行
+    expect(
+      isSnapshotAuthorized(new Headers({ host: 'pulse.example.com' }), { env: {} }),
+    ).toEqual({ ok: false, reason: 'missing-config-production' });
+    expect(
+      isSnapshotAuthorized(new Headers({ host: 'localhost:3000' }), { env: {} }),
     ).toEqual({ ok: true, reason: 'missing-config' });
+  });
+
+  it('运行时标识为空串或未知值时同样按生产 fail-closed（P2-18 收口）', () => {
+    for (const env of [
+      { NEXTJS_ENV: '', NODE_ENV: '' },
+      { NEXTJS_ENV: '   ' },
+      { NEXTJS_ENV: 'staging' },
+      { NEXTJS_ENV: 'development', NODE_ENV: 'unknown' },
+    ]) {
+      expect(
+        isSnapshotAuthorized(new Headers({ host: 'pulse.example.com' }), { env }),
+        JSON.stringify(env),
+      ).toEqual({ ok: false, reason: 'missing-config-production' });
+    }
   });
 
   it('显式 ALLOW_INSECURE_SNAPSHOT=1 可在生产非本地 Host 下放行', () => {
@@ -1044,21 +1094,50 @@ describe('enrichMissingMetadata 快照后元数据补全', () => {
       cached([makeTrending(alpha, 10, 2), makeTrending(beta, 90, 1)]),
     );
     upstreamMocks.searchRepos.mockResolvedValue(cached([]));
-    // 模拟上游请求挂起不返回：补全只能等待剩余预算超时
+    // 模拟上游请求挂起不返回：用假时钟精确推进到预算截止，告别真实 20ms sleep 的抖动
     upstreamMocks.fetchRepoDetail.mockImplementation(() => new Promise(() => {}));
+    vi.useFakeTimers();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const pending = enrichMissingMetadata([alpha, beta], 10, {
+        concurrency: 1,
+        timeBudgetMs: 20,
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      const result = await pending;
 
-    const result = await enrichMissingMetadata([alpha, beta], 10, {
-      concurrency: 1,
-      timeBudgetMs: 20,
+      expect(result.attempted).toBe(1);
+      expect(result.succeeded).toBe(0);
+      expect(result.failed).toBe(1);
+      expect(result.skipped).toBe(1);
+      expect(result.budgetExhausted).toBe(true);
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('存在失败或预算耗尽时输出一行补全汇总日志（P2-16）', async () => {
+    const alpha = makeRepo({ fullName: 'a/alpha' });
+    const beta = makeRepo({ fullName: 'b/beta' });
+    upstreamMocks.fetchRepoDetail.mockImplementation(async (fullName: string) => {
+      if (fullName === 'a/alpha') throw new RepoNotFoundError(fullName);
+      return cached(makeRepo({ fullName, createdAt: '2020-01-01T00:00:00Z', pushedAt: '2024-01-01T00:00:00Z' }));
     });
-    warn.mockRestore();
-
-    expect(result.attempted).toBe(1);
-    expect(result.succeeded).toBe(0);
-    expect(result.failed).toBe(1);
-    expect(result.skipped).toBe(1);
-    expect(result.budgetExhausted).toBe(true);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const result = await enrichMissingMetadata([alpha, beta], 10, { concurrency: 1 });
+      expect(result.failed).toBe(1);
+      expect(result.succeeded).toBe(1);
+      const summaryCall = warn.mock.calls.find(([message]) =>
+        String(message).includes('快照补全汇总'),
+      );
+      expect(summaryCall?.[0]).toContain('attempted=2');
+      expect(summaryCall?.[0]).toContain('succeeded=1');
+      expect(summaryCall?.[0]).toContain('failed=1');
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('重复 fullName 去重后只请求一次，skipped 不重复计数', async () => {

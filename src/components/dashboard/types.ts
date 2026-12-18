@@ -71,7 +71,7 @@ export interface RepoDetailResponse {
  * 之所以所有字段都是可选的：后端在不同失败路径下返回的字段并不统一——
  * - 成功：`{ ok: true, window, date, repos, snapshots, sources }`；
  * - 两条上游都不可用（503）：`{ ok: false, error, sources }`；
- * - 其他写入失败（500）/ 请求体非法（400）/ 跨站请求（403）：`{ error, detail? }`，
+ * - 其他写入失败（500）：`{ error, requestId, detail? }`；请求体非法（400）/ 跨站请求（403）：`{ error }`，
  *   甚至不带 `ok` 字段。
  * 调用方必须显式判断 `res.ok && body?.ok === true` 才能当作成功处理，
  * 不能只看 HTTP 状态或只看 `ok` 字段其中之一。

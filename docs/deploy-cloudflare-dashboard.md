@@ -9,7 +9,7 @@
 | Cloudflare 资源 | 名字 | 从哪来 |
 | --- | --- | --- |
 | Worker | `github-pulse` | `wrangler.jsonc` 的 `name` |
-| D1 数据库 | `github-pulse` | **需要你先在控制台创建**，再把 ID 填回 `wrangler.jsonc` |
+| D1 数据库 | `github-pulse` | 仓库已绑定原维护者的专用库；**在你自己的账号部署时需先在控制台创建，再把新 ID 填回 `wrangler.jsonc`** |
 | 静态资源 | `ASSETS`（Worker 的 Assets 绑定） | 构建产物 `.open-next/assets` |
 | Cron 定时器 | 每天 `17 2 * * *`（UTC）| `wrangler.jsonc` 的 `triggers.crons` |
 
@@ -28,14 +28,14 @@
 
 ## 步骤 2：把 Database ID 填进配置文件并推送
 
-这是整个界面流程中**唯一需要改代码**的地方。打开 `wrangler.jsonc`：
+这是整个界面流程中**唯一需要改代码**的地方。仓库里当前的 `database_id` 已绑定原维护者的专用 D1（不是占位符）；在**你自己的** Cloudflare 账号部署时必须替换成步骤 1 创建的库 ID，否则绑定会指向不属于你的库并报错（是否把仓库默认 id 改为占位符待 owner 最终定夺）。打开 `wrangler.jsonc`：
 
 ```jsonc
 "d1_databases": [
   {
     "binding": "DB",
     "database_name": "github-pulse",
-    "database_id": "00000000-0000-0000-0000-000000000000"  // ← 换成步骤 1 复制的真实 ID
+    "database_id": "<替换为你账号下步骤 1 复制的真实 ID>"  // ← 不要沿用仓库里原维护者的专用库 ID
   }
 ]
 ```
@@ -48,7 +48,7 @@ git commit -m "配置 Cloudflare D1 数据库 ID"
 git push
 ```
 
-**为什么不能只在面板里加绑定**：每次部署时 wrangler 会按 `wrangler.jsonc` 重写 Worker 的绑定，占位 ID 会导致绑定指向不存在的库（报 `D1_ERROR` 或直接部署失败）。配置文件才是唯一事实来源。
+**为什么不能只在面板里加绑定**：每次部署时 wrangler 会按 `wrangler.jsonc` 重写 Worker 的绑定，id 缺失/不属于当前账号会导致绑定指向不存在的库（报 `D1_ERROR` 或直接部署失败）。配置文件才是唯一事实来源。
 
 ## 步骤 3：从 GitHub 创建 Worker
 
@@ -78,7 +78,7 @@ Worker 页面 → **Settings（设置）→ Variables and Secrets（变量和密
 | 名称 | 类型 | 值 |
 | --- | --- | --- |
 | `GITHUB_TOKEN` | **Secret**（加密） | 一个 GitHub Personal Access Token（无需任何 scope，公开数据只读即可） |
-| `SNAPSHOT_TOKEN` | **Secret**（加密） | 自己生成的一串随机字符（例如 `openssl rand -hex 24`）。**线上必填**：生产环境（`NEXTJS_ENV=production` 且非本地 Host）未配置时 `/api/snapshot` 会 fail-closed 返回 503，`/api/health` 的 `warnings` 会提示 `SNAPSHOT_TOKEN_MISSING`；这也是 Cron 能继续跑快照的前提 |
+| `SNAPSHOT_TOKEN` | **Secret**（加密） | 自己生成的一串随机字符（例如 `openssl rand -hex 24`）。**线上必填**：生产运行时（`NEXTJS_ENV=production` 或 `NODE_ENV=production`，两者均未设置/空串/未知值也按生产处理）且 Host 严格解析后非本地地址未配置时，`/api/snapshot` 会 fail-closed 返回 503，`/api/health` 的 `warnings` 会提示 `SNAPSHOT_TOKEN_MISSING`；这也是 Cron 能继续跑快照的前提 |
 
 `SNAPSHOT_TOKEN` 的作用：`/api/snapshot` 是唯一会抓上游并写库的入口，配置令牌后 Cron（`worker.ts`）会自动带上 `Authorization: Bearer`，手工触发则用：
 
@@ -129,13 +129,14 @@ Worker 页面 → **Triggers（触发器）→ Cron Triggers**，应能看到 `1
 | --- | --- |
 | 构建报 `command not found: opennextjs-cloudflare` | 构建环境设置了 `NODE_ENV=production`，devDependencies 被跳过。删掉该变量 |
 | 构建报 `Could not resolve "./.open-next/worker.js"` | Build command 没跑，或写成了 `npm run build`。必须是 `npx opennextjs-cloudflare build` |
-| 部署后接口 500，日志有 `未找到 D1 绑定 DB` | `wrangler.jsonc` 的 `database_id` 还是占位 UUID，或 `binding` 被改成别的名字（代码里固定读 `env.DB`） |
+| 部署后接口 500，日志有 `未找到 D1 绑定 DB` | `wrangler.jsonc` 的 `database_id` 仍指向原维护者的专用库/不属于当前账号（需换成自己创建的 D1 ID），或 `binding` 被改成别的名字（代码里固定读 `env.DB`） |
 | 部署后接口 500，日志有 `D1_ERROR` / `no such table` | 极少数情况下首次请求自举失败（例如一次性并发建表）；再刷新一次即可。仍失败则查日志里的 SQL 报错 |
 | 手动 `POST /api/snapshot` 返回 401 | 已配置 `SNAPSHOT_TOKEN` 但请求没带令牌；用 `Authorization: Bearer $SNAPSHOT_TOKEN` 重试 |
 | `POST /api/snapshot` 返回 503 且提示「未配置 SNAPSHOT_TOKEN」 | 生产环境 fail-closed：执行 `wrangler secret put SNAPSHOT_TOKEN`（或控制台添加 Secret）后重新部署；`/api/health` 的 `warnings` 也会提示 |
 | Cron 日志出现 503 / 401 | 先核对 `SNAPSHOT_TOKEN` 是否已配置且与手工触发一致；生产漏配会返回 503 |
 | 本地 `npm run preview` / `wrangler dev --test-scheduled` 触发 Cron 返回 503 | 本地预览同样加载 `wrangler.jsonc` 的 `NEXTJS_ENV=production`，内部 Cron 请求指向 `https://github-pulse.internal`（非本地 Host；Host 缺失同样视为非本地），未配置 `SNAPSHOT_TOKEN` 时按生产 fail-closed 拒绝。在 `.dev.vars` 配置 `SNAPSHOT_TOKEN`（`worker.ts` 会自动带 Bearer 头），或临时设置 `ALLOW_INSECURE_SNAPSHOT=1` |
-| `GET /api/rankings` 返回 429 | 客户端 IP 触发限流（120 次/60 秒/实例），按 `Retry-After` 等待；进程内计数是多实例近似值 |
+| 接口 500/503 只返回通用 `error` 与 `requestId` | 生产默认不回显内部 `detail`（`NEXTJS_ENV=production`、`NODE_ENV` 缺失/空串/未知值都按生产处理）；用 `requestId` 在 Worker Logs 中搜索 `[api/...] requestId=...` 查原始异常。本地排查可设 `EXPOSE_ERROR_DETAIL=1`（且显式 development/test 非生产环境） |
+| `GET /api/rankings` 或 `/api/repos` 返回 429 | 客户端 IP 触发该路由的限流（各 120 次/60 秒/实例，`rankings` 与 `repos` 使用独立计数桶），按 `Retry-After` 等待；进程内计数是多实例近似值 |
 | 页面能用但一直降级、`degraded: true` | 没配 `GITHUB_TOKEN`，共享出口 IP 把匿名配额用完了；或 GitHub 侧限流（403/429） |
 | `stale: true` 一直出现 | 上游长时间不可用，接口在用过期缓存兜底；先确认 token 与网络 |
 | Cron 到点没跑 | Triggers 页面看有没有 `17 2 * * *`；Cron 日志在 Worker → Logs（需开启 observability，`wrangler.jsonc` 已开启） |

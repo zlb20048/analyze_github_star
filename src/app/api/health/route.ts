@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getDbStats, getDeltaRanksStats } from '@/lib/db';
+import { createInternalErrorResponse } from '@/lib/api-errors';
 import { getSecurityWarnings } from '@/lib/rankings/service';
 
 /**
@@ -20,7 +21,8 @@ export const dynamic = 'force-dynamic';
  * 约定：
  * - 200 `{ ok: true, checkedAt, db, warnings }`：数据库可读；
  *   `warnings` 暴露部署配置告警（如未配置 SNAPSHOT_TOKEN），只含状态文案不含密钥值（P1-5）；
- * - 503 `{ ok: false, error }`：数据库不可读（绑定缺失、建表失败、D1 故障）。
+ * - 503 `{ ok: false, error, requestId }`：数据库不可读（绑定缺失、建表失败、D1 故障）；
+ *   `requestId` 用于与服务端日志关联，原始异常默认不回显（P2-1）。
  *   探针只需看状态码，不需要解析内容。
  */
 export async function GET(): Promise<NextResponse> {
@@ -37,8 +39,12 @@ export async function GET(): Promise<NextResponse> {
       warnings: getSecurityWarnings(),
     });
   } catch (error) {
-    console.error('[api/health] 数据库探测失败：', error);
-    const detail = error instanceof Error ? error.message : String(error);
-    return NextResponse.json({ ok: false, error: '数据库不可用', detail }, { status: 503 });
+    return createInternalErrorResponse({
+      tag: 'api/health',
+      message: '数据库不可用',
+      error,
+      status: 503,
+      extra: { ok: false },
+    });
   }
 }

@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { EXPOSE_ERROR_DETAIL_ENV } from '@/lib/api-errors';
+import { SnapshotUnavailableError } from '@/lib/rankings/service';
 import { POST } from './route';
+
+/** process.env.NODE_ENV 在类型上是只读的，测试里通过可变视图临时切换环境 */
+const mutableEnv = process.env as Record<string, string | undefined>;
 
 /**
  * POST /api/snapshot 路由级单测（P1-5 / 内部 Cron 路径）。
@@ -166,5 +171,89 @@ describe('POST /api/snapshot 鉴权与内部 Cron 路径（P1-5）', () => {
     expect(dbMocks.pruneHttpCache).toHaveBeenCalledTimes(1);
     const body = (await response.json()) as { ok?: boolean; window?: string };
     expect(body).toMatchObject({ ok: true, window: 'daily' });
+  });
+});
+
+
+describe('POST /api/snapshot 参数校验与内部错误脱敏（P2-1 / P2-14）', () => {
+  const originalExpose = process.env[EXPOSE_ERROR_DETAIL_ENV];
+  const originalNodeEnv = process.env.NODE_ENV;
+  const originalToken = process.env.SNAPSHOT_TOKEN;
+
+  afterEach(() => {
+    if (originalExpose === undefined) delete process.env[EXPOSE_ERROR_DETAIL_ENV];
+    else process.env[EXPOSE_ERROR_DETAIL_ENV] = originalExpose;
+    mutableEnv.NODE_ENV = originalNodeEnv;
+    if (originalToken === undefined) delete process.env.SNAPSHOT_TOKEN;
+    else process.env.SNAPSHOT_TOKEN = originalToken;
+    vi.restoreAllMocks();
+  });
+
+  it('两条上游全部失败时保留 503 公开语义与 sources', async () => {
+    serviceMocks.fetchAndPersistSnapshot.mockRejectedValueOnce(
+      new SnapshotUnavailableError('daily', { trending: false, search: false }),
+    );
+
+    const response = await POST(makeRequest('?window=daily'));
+    const body = (await response.json()) as {
+      ok?: boolean;
+      error?: string;
+      sources?: { trending: boolean; search: boolean };
+    };
+
+    expect(response.status).toBe(503);
+    expect(body.ok).toBe(false);
+    expect(body.error).toContain('快照窗口 "daily"');
+    expect(body.sources).toEqual({ trending: false, search: false });
+  });
+
+  it('查询串 window/universe 非法时返回 400，且不调用快照 service', async () => {
+    const badWindow = await POST(makeRequest('?window=yearly'));
+    expect(badWindow.status).toBe(400);
+    expect(((await badWindow.json()) as { error?: string }).error).toContain('非法 window');
+
+    const badUniverse = await POST(makeRequest('?universe=yes'));
+    expect(badUniverse.status).toBe(400);
+    expect(((await badUniverse.json()) as { error?: string }).error).toContain('非法 universe');
+
+    const badBody = await POST(makeRequest('', {}, { window: 'yearly' }));
+    expect(badBody.status).toBe(400);
+
+    expect(serviceMocks.fetchAndPersistSnapshot).not.toHaveBeenCalled();
+  });
+
+  it('未预期异常在生产环境返回 500 通用错误与 requestId，不回显 detail', async () => {
+    mutableEnv.NODE_ENV = 'production';
+    process.env.SNAPSHOT_TOKEN = TEST_TOKEN;
+    serviceMocks.fetchAndPersistSnapshot.mockRejectedValueOnce(
+      new Error('D1_ERROR: secret snapshot write'),
+    );
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const response = await POST(
+      makeRequest('?window=daily', { authorization: `Bearer ${TEST_TOKEN}` }),
+    );
+    const body = (await response.json()) as Record<string, unknown>;
+
+    expect(response.status).toBe(500);
+    expect(body.error).toBe('快照写入失败');
+    expect(typeof body.requestId).toBe('string');
+    expect(body.detail).toBeUndefined();
+    expect(JSON.stringify(body)).not.toContain('secret snapshot write');
+    expect(String(log.mock.calls[0][0])).toContain('api/snapshot');
+    expect(String(log.mock.calls[0][0])).toContain(`requestId=${body.requestId as string}`);
+  });
+
+  it('显式开发开关开启时回显 detail', async () => {
+    mutableEnv.NODE_ENV = 'test';
+    process.env[EXPOSE_ERROR_DETAIL_ENV] = '1';
+    serviceMocks.fetchAndPersistSnapshot.mockRejectedValueOnce(new Error('本地调试细节'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const response = await POST(makeRequest('?window=daily'));
+    const body = (await response.json()) as { detail?: string };
+
+    expect(response.status).toBe(500);
+    expect(body.detail).toBe('本地调试细节');
   });
 });

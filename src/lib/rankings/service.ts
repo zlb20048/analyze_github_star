@@ -12,6 +12,7 @@ import {
 } from '../db';
 import { RepoNotFoundError, fetchRepoDetail, searchRepos } from '../github/search';
 import { fetchTrending } from '../github/trending';
+import { isProductionRuntime } from '../runtime-env';
 import type {
   DashboardData,
   DeltaSource,
@@ -956,6 +957,10 @@ async function fetchRepoDetailWithBudget(
  *   叠加大量外部请求逼近 Workers 子请求/时长上限；
  * - 受总时间预算约束（默认 8 秒）：预算耗尽后停止领取新候选，进行中的请求按
  *   剩余预算超时，未处理的候选计入 `skipped` 并置 `budgetExhausted=true`；
+ *   预算只包裹 `fetchRepoDetail` 上游请求，不含 `upsertRepos` 写库——后者是 D1
+ *   本地单行写入、不产生外部等待，拼进 Promise.race 可能在写入成功后因预算边界
+ *   被误判为失败；也不向 `fetchRepoDetail` 透传 AbortSignal（EnvHttpProxyAgent 对
+ *   AbortSignal 支持不完整，底层已有独立硬超时，race 已保证主流程不被挂起拖住）；
  * - 单条失败（RepoNotFoundError、限流、超时等）只计入 failed 并打印警告，
  *   绝不向上抛——补全属于数据质量优化，不能把已经写好的快照标成失败。
  *
@@ -1037,6 +1042,14 @@ export async function enrichMissingMetadata(
   // 只在「上限内仍有候选未尝试」时为真，用于区分预算耗尽与正常达到单次上限。
   result.skipped = eligible.length - result.attempted;
   result.budgetExhausted = result.attempted < candidates.length;
+  // 存在失败或预算耗尽时输出一行汇总，便于在 Cron 日志里直接看出补全健康度（P2-16）。
+  // 失败仓库不做持久负缓存：下一次快照仍会在上限与预算内重试，频率由快照节奏约束。
+  if (result.failed > 0 || result.budgetExhausted) {
+    console.warn(
+      `[service] 快照补全汇总：attempted=${result.attempted} succeeded=${result.succeeded} ` +
+        `failed=${result.failed} skipped=${result.skipped} budgetExhausted=${result.budgetExhausted}`,
+    );
+  }
   return result;
 }
 
@@ -1348,25 +1361,67 @@ export interface SnapshotAuthContext {
 }
 
 /**
+ * 解析 Host 头并校验端口是否合法；任何畸形输入返回 null。
+ *
+ * 旧实现只做 `split(':')[0]` / `slice` 剥离端口，导致 `localhost:evil`、
+ * `[::1]evil` 等畸形 Host 被误判为本地（P1 遗留观察）。这里改为严格解析：
+ * - 拒绝空白/路径/查询/片段/用户信息/反斜杠等字符；
+ * - IPv6 仅接受 `[<hex/colon>]` 后接可选纯数字端口；
+ * - 普通主机名逐 label 校验（无空 label、无首尾连字符、label ≤ 63）；
+ * - 端口必须是 1–65535 的纯数字，不允许空端口或尾部垃圾。
+ */
+function parseHostHeader(raw: string): { hostname: string; ipv6: boolean } | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || /[\s/?#@\\]/.test(trimmed)) return null;
+
+  // 先尝试 IPv6 字面量：[::1] 或 [::1]:3000
+  if (trimmed.includes('[') || trimmed.includes(']')) {
+    const match = /^\[([0-9a-f:.]+)\](?::(\d+))?$/.exec(trimmed);
+    if (!match) return null;
+    const port = match[2];
+    if (port !== undefined) {
+      const portNumber = Number(port);
+      if (!Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65535) return null;
+    }
+    return { hostname: match[1], ipv6: true };
+  }
+
+  const match = /^([a-z0-9.-]+)(?::(\d+))?$/.exec(trimmed);
+  if (!match) return null;
+  const hostname = match[1];
+  const port = match[2];
+  if (port !== undefined) {
+    const portNumber = Number(port);
+    if (!Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65535) return null;
+  }
+  // 逐 label 校验：同时拒绝空 label（前导/尾随/连续点）与过长的 label
+  const labels = hostname.split('.');
+  if (
+    labels.some(
+      (label) => label.length === 0 || label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label),
+    )
+  ) {
+    return null;
+  }
+  return { hostname, ipv6: false };
+}
+
+/**
  * 判断请求 Host 是否是本地开发地址。
  *
  * 只有在生产运行时里才需要区分本地/非本地：本地 `localhost:3000` 或 `127.0.0.1`
- * 仍允许无令牌快照；缺失 Host（异常请求）保守视为非本地，从而失败关闭。
+ * 仍允许无令牌快照；缺失或畸形 Host 保守视为非本地，从而失败关闭。
  * `*.localhost` 覆盖 Next 16 dev server 允许的本地子域写法。
  */
 function isLocalRequestHost(host: string | null | undefined): boolean {
   if (!host) return false;
-  const trimmed = host.trim().toLowerCase();
-  if (!trimmed) return false;
-  // IPv6 字面量形如 [::1]:3000，先剥掉方括号与端口
-  const hostname = trimmed.startsWith('[')
-    ? trimmed.slice(1, trimmed.indexOf(']') === -1 ? undefined : trimmed.indexOf(']'))
-    : trimmed.split(':')[0];
+  const parsed = parseHostHeader(host);
+  if (!parsed) return false;
+  if (parsed.ipv6) return parsed.hostname === '::1';
   return (
-    hostname === 'localhost' ||
-    hostname.endsWith('.localhost') ||
-    hostname === '127.0.0.1' ||
-    hostname === '::1'
+    parsed.hostname === 'localhost' ||
+    parsed.hostname.endsWith('.localhost') ||
+    parsed.hostname === '127.0.0.1'
   );
 }
 
@@ -1417,11 +1472,13 @@ function constantTimeEqual(a: string, b: string): boolean {
  * - `Authorization: Bearer <token>`（worker/cron 等标准客户端）
  * - `x-snapshot-token: <token>`（便于手工 curl，不污染 Authorization 语义）
  *
- * 未配置 `SNAPSHOT_TOKEN` 时的边界（P1-5）：
+ * 未配置 `SNAPSHOT_TOKEN` 时的边界（P1-5 / P2 收口）：
  * - 存在显式 `ALLOW_INSECURE_SNAPSHOT=1` → 放行（受控环境的逃生开关）；
- * - 运行时为生产（`NEXTJS_ENV === 'production'`）且请求 Host 非本地 → 失败关闭，
- *   返回 `missing-config-production`（route 映射 503），避免漏配 secret 时把写库入口暴露给公网；
- * - 其余情况（本地开发 / 非生产运行时 / 生产但本地 Host）→ 放行并返回 `missing-config`，
+ * - 运行时为生产（共享 `isProductionRuntime`：`NEXTJS_ENV === 'production'` 或
+ *   `NODE_ENV === 'production'`，两者都未设置/空串/未知值也按生产处理）且请求
+ *   Host 非本地 → 失败关闭，返回 `missing-config-production`（route 映射 503），
+ *   避免漏配 secret 时把写库入口暴露给公网；
+ * - 其余情况（显式非生产运行时 / 生产但本地 Host）→ 放行并返回 `missing-config`，
  *   由 route 层打印一次警告。
  *
  * 安全约定：返回值只包含 reason，绝不回显令牌；调用方打印日志时也只能用 reason。
@@ -1443,7 +1500,7 @@ export function isSnapshotAuthorized(
       return { ok: true, reason: 'missing-config' };
     }
     const host = context.host !== undefined ? context.host : headers.get('host');
-    if (env.NEXTJS_ENV === 'production' && !isLocalRequestHost(host)) {
+    if (isProductionRuntime(env) && !isLocalRequestHost(host)) {
       return { ok: false, reason: 'missing-config-production' };
     }
     return { ok: true, reason: 'missing-config' };
